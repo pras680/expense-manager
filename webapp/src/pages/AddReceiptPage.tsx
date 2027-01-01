@@ -9,13 +9,13 @@ import { useParserStatus } from '../hooks/useParserStatus'
 import {
   findDuplicateForMerge,
   mergeIntoReceipt,
-  insertReceipt,
+  saveNewReceipt,
   parseReceiptText,
   parseReceiptImage,
   uploadReceiptImage,
   ParserRateLimitedError,
   type ReceiptWriteInput,
-  type DuplicateCandidateRow
+  type DuplicateMatch
 } from '../lib/supabaseClient'
 import { compressImage, blobToBase64 } from '../lib/imageUtils'
 import { DEFAULT_CURRENCY } from '../lib/categories'
@@ -205,7 +205,7 @@ function MergeConfirmDialog({
   onKeepSeparate,
   onDismiss
 }: {
-  duplicate: DuplicateCandidateRow
+  duplicate: DuplicateMatch
   busy: boolean
   onMerge: () => void
   onKeepSeparate: () => void
@@ -217,6 +217,21 @@ function MergeConfirmDialog({
     ? null
     : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
 
+  const what = `${duplicate.merchant ? ` for ${duplicate.merchant}` : ''}${dateLabel ? ` on ${dateLabel}` : ''}`
+  // Three situations, same two choices:
+  // - weak: only the amount and the day agree, so it's a question, not a claim.
+  // - already typed/photographed: most likely the same paper scanned twice.
+  // - an SMS/email import of this charge: the usual "complete it" merge.
+  let title = 'Looks like a duplicate'
+  let body = `This matches a receipt already imported via ${sourceLabel}${what}${duplicate.reviewed ? '' : ', still waiting for review'}. Merge what you just read into it, or save this as a separate receipt?`
+  if (duplicate.strength === 'weak') {
+    title = 'Same purchase?'
+    body = `There's already a receipt for the same amount${what}, added via ${sourceLabel}. If it's the same purchase, merge this into it. Otherwise keep both.`
+  } else if (duplicate.sameOrRicher) {
+    title = 'Already saved?'
+    body = `A receipt${what} was already added via ${sourceLabel}. Merge this into it (its details stay as they are), or save this as a separate receipt?`
+  }
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 sm:items-center" onClick={onDismiss}>
       <div
@@ -224,13 +239,8 @@ function MergeConfirmDialog({
         style={{ paddingBottom: 'calc(1.5rem + env(safe-area-inset-bottom))' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 className="font-display text-lg font-semibold text-ink">Looks like a duplicate</h2>
-        <p className="mt-1.5 text-sm text-muted">
-          This matches a receipt already imported via {sourceLabel}
-          {duplicate.merchant ? ` for ${duplicate.merchant}` : ''}
-          {dateLabel ? ` on ${dateLabel}` : ''}, still waiting for review. Merge what you just read into it, or
-          save this as a separate receipt?
-        </p>
+        <h2 className="font-display text-lg font-semibold text-ink">{title}</h2>
+        <p className="mt-1.5 text-sm text-muted">{body}</p>
         <div className="mt-5 flex flex-col gap-2">
           <button
             type="button"
@@ -282,7 +292,7 @@ export function AddReceiptPage() {
   const [cooldown, setCooldown] = useState<{ input: ParseInput; until: number | null } | null>(null)
   // A likely duplicate found on submit — held here so the user picks merge
   // vs. separate instead of it happening silently.
-  const [pendingMerge, setPendingMerge] = useState<{ input: ReceiptWriteInput; duplicate: DuplicateCandidateRow } | null>(null)
+  const [pendingMerge, setPendingMerge] = useState<{ input: ReceiptWriteInput; duplicate: DuplicateMatch } | null>(null)
   const [mergeChoiceBusy, setMergeChoiceBusy] = useState(false)
 
   function applyOutcome(input: ParseInput, outcome: ParseOutcome) {
@@ -424,11 +434,13 @@ export function AddReceiptPage() {
   }
 
   async function handleSubmit(input: ReceiptWriteInput) {
-    // A same-charge candidate from a thinner source (SMS/Gmail) pauses the
-    // save here instead of merging silently — the user picks merge vs.
-    // separate below. A failed check must never block a legitimate save,
-    // same fail-open convention as the two server-side pipelines' own guards.
-    let duplicate: DuplicateCandidateRow | null = null
+    // Any receipt that could be the same charge pauses the save here instead
+    // of merging silently — the user picks merge vs. separate below. That now
+    // includes an earlier photo/manual entry (the same paper scanned twice)
+    // and a same-amount, same-day receipt with nothing else in common. A
+    // failed check must never block a legitimate save, same fail-open
+    // convention as the two server-side pipelines.
+    let duplicate: DuplicateMatch | null = null
     try {
       duplicate = await findDuplicateForMerge(input)
     } catch {
@@ -438,9 +450,12 @@ export function AddReceiptPage() {
       setPendingMerge({ input, duplicate })
       return
     }
-    await insertReceipt(input)
+    // The database re-checks as part of the save itself: if an SMS/email
+    // import of this charge landed in the moment since the lookup above, the
+    // save is folded into it rather than leaving two rows.
+    const saved = await saveNewReceipt(input)
     await refresh()
-    goToReceiptsList()
+    goToReceiptsList(saved.action === 'merged' ? { id: saved.receiptId, merchant: saved.merchant } : undefined)
   }
 
   async function handleMergeChoice(choice: 'merge' | 'separate') {
@@ -450,12 +465,12 @@ export function AddReceiptPage() {
     setError(null)
     try {
       if (choice === 'merge') {
-        await mergeIntoReceipt(duplicate, input)
+        await mergeIntoReceipt(duplicate.id, input)
         await refresh()
         setPendingMerge(null)
         goToReceiptsList({ id: duplicate.id, merchant: duplicate.merchant })
       } else {
-        await insertReceipt(input)
+        await saveNewReceipt(input, 'separate')
         await refresh()
         setPendingMerge(null)
         goToReceiptsList()

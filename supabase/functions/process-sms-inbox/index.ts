@@ -7,9 +7,10 @@ import { serve } from 'https://deno.land/std@0.224.0/http/server.ts'
 //   - inserts directly into `receipts`, no pending-review queue (the iOS app's
 //     review step isn't ported — sms_inbox itself already accepts messages
 //     unattended, this is consistent with that).
-//   - the duplicate guard is a simple same-total/same-day check, not the iOS
-//     app's ~250-line fuzzy cross-source matching (that logic is coupled to
-//     in-memory app state and isn't reasonably portable in small form).
+//   - the duplicate check is not done here at all: every receipt is handed to
+//     the database's ingest_receipt() (multiuser-24-receipt-dedupe.sql), which
+//     checks for a duplicate and inserts/merges/skips in one locked
+//     transaction — the same function scan-gmail and the webapp use.
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
@@ -503,55 +504,6 @@ async function processRow(
 
   const { rate, converted } = await convertCurrency(totalRaw, receiptCurrency, defaultCurrency, normalizedDate)
 
-  // Duplicate guard, scoped to the household and qualified by merchant.
-  //
-  // Household scope is what stops a shared family card double-counting: the same
-  // bank alert reaches both phones, each person's Shortcut files its own
-  // sms_inbox row (body_hash is unique per user now), but only the first one
-  // becomes a receipt.
-  //
-  // Merchant qualification matters just as much — amount-and-date alone matched
-  // any unrelated purchase of the same value on the same day, silently dropping
-  // legitimate receipts. That was tolerable for one user and is not for several.
-  try {
-    const d = new Date(normalizedDate)
-    const from = new Date(d.getTime() - 24 * 60 * 60 * 1000).toISOString()
-    const to = new Date(d.getTime() + 24 * 60 * 60 * 1000).toISOString()
-    const scope = owner.householdId
-      ? `household_id=eq.${owner.householdId}`
-      : `user_id=eq.${owner.userId}`
-    const dupResp = await fetch(
-      `${SUPABASE_URL}/rest/v1/receipts?select=id,merchant,date,card_bank,card_last4&${scope}` +
-      `&total=gte.${(converted - 0.01).toFixed(2)}&total=lte.${(converted + 0.01).toFixed(2)}` +
-      `&date=gte.${from}&date=lte.${to}&limit=10`,
-      { headers }
-    )
-    if (dupResp.ok) {
-      const dupRows = await dupResp.json()
-      const needle = merchant.toLowerCase()
-      const cardKey = cardBank && cardLast4 ? `${cardBank.toLowerCase()}|${cardLast4}` : null
-      const match = Array.isArray(dupRows) && dupRows.some((r: { merchant?: string | null; date?: string | null; card_bank?: string | null; card_last4?: string | null }) => {
-        const other = (r.merchant ?? '').toLowerCase()
-        if (other === needle || (other !== '' && (other.includes(needle) || needle.includes(other)))) return true
-        // Merchant text disagrees between sources more often than it should — e.g. an
-        // SMS names the actual merchant ("Transit") while the bank's own email names
-        // the bank instead ("UOB"), for the same charge. Same card + same amount + same
-        // calendar date is an independent signal strong enough to catch that case even
-        // when merchant text shares nothing.
-        if (cardKey && r.card_bank && r.card_last4 && utcDay(r.date) === utcDay(normalizedDate)) {
-          return `${r.card_bank.toLowerCase()}|${r.card_last4}` === cardKey
-        }
-        return false
-      })
-      if (match) {
-        await markRow(row.id, headers, 'skipped', 'Likely duplicate', null)
-        return 'skipped'
-      }
-    }
-  } catch (_err) {
-    // A failed duplicate check shouldn't block a legitimate insert.
-  }
-
   const rawOcrJson = {
     raw_text: smsText,
     extracted_digits: cardLast4 ?? '',
@@ -586,12 +538,9 @@ async function processRow(
     // human confirms the merchant, amount and date are right.
   }
 
-  // `receipts` doesn't actually have top-level receipt_amount/default_currency/
-  // receipt_currency/conversion_rate/converted_total columns (only category,
-  // card_last4, card_bank do) — matching SupabaseService.insertReceiptToDB's
-  // own try-with-optional-columns-then-retry-without pattern, since the same
-  // schema-cache "column not found" error happens here for the same reason.
-  const insertBodyWithOptionalColumns = {
+  // receipt_amount & co. are not columns on every environment;
+  // ingest_receipt only writes the ones this database actually has.
+  const insertBody = {
     ...baseInsertBody,
     receipt_amount: totalRaw,
     default_currency: defaultCurrency,
@@ -603,43 +552,91 @@ async function processRow(
     card_bank: cardBank
   }
 
-  const insertBodyLegacy = {
-    ...baseInsertBody,
-    category,
-    card_last4: cardLast4,
-    card_bank: cardBank
-  }
+  return saveReceipt(row, headers, insertBody, 'Insert failed')
+}
 
+// Hands a parsed SMS receipt to ingest_receipt(), which decides under a
+// per-household lock whether it is new (insert) or a charge the household
+// already has (skip — an SMS is the thinnest source, so it never replaces
+// anything). Household scope is what stops a shared card double-counting when
+// the same alert reaches two phones; the lock is what stops this function and
+// scan-gmail, which run on the same cron tick, from both inserting the same
+// charge because neither had committed when the other looked.
+async function saveReceipt(
+  row: SMSInboxRow,
+  headers: RestHeaders,
+  insertBody: Record<string, unknown>,
+  failurePrefix: string
+): Promise<'processed' | 'skipped' | 'failed'> {
   try {
-    let insertResp = await fetch(`${SUPABASE_URL}/rest/v1/receipts`, {
-      method: 'POST',
-      headers: { ...headers, Prefer: 'return=representation' },
-      body: JSON.stringify(insertBodyWithOptionalColumns)
-    })
-    if (!insertResp.ok) {
-      const errBody = await insertResp.text()
-      if (isMissingColumnError(insertResp.status, errBody)) {
-        insertResp = await fetch(`${SUPABASE_URL}/rest/v1/receipts`, {
-          method: 'POST',
-          headers: { ...headers, Prefer: 'return=representation' },
-          body: JSON.stringify(insertBodyLegacy)
-        })
-        if (!insertResp.ok) {
-          const retryErrBody = await insertResp.text()
-          throw new Error(`Insert HTTP ${insertResp.status}: ${retryErrBody.slice(0, 200)}`)
-        }
-      } else {
-        throw new Error(`Insert HTTP ${insertResp.status}: ${errBody.slice(0, 200)}`)
-      }
+    const result = await ingestReceipt(insertBody, headers)
+    if (result.action === 'skipped') {
+      const of = result.match?.merchant ? ` of "${result.match.merchant}"` : ''
+      await markRow(row.id, headers, 'skipped', `Likely duplicate${of}`, null)
+      return 'skipped'
     }
-    const inserted = await insertResp.json()
-    const receiptId = Array.isArray(inserted) ? inserted[0]?.id : inserted?.id
-    await markRow(row.id, headers, 'processed', null, receiptId ?? null)
+    await markRow(row.id, headers, 'processed', null, result.receipt_id ?? null)
     return 'processed'
   } catch (err) {
-    await markRow(row.id, headers, 'failed', `Insert failed: ${err instanceof Error ? err.message : String(err)}`, null)
+    await markRow(row.id, headers, 'failed', `${failurePrefix}: ${err instanceof Error ? err.message : String(err)}`, null)
     return 'failed'
   }
+}
+
+type IngestResult = {
+  action: 'inserted' | 'merged' | 'skipped'
+  receipt_id: string | null
+  reason?: string
+  match?: { id: string; merchant: string | null; date: string | null; source: string | null }
+}
+
+const OPTIONAL_RECEIPT_COLUMNS = [
+  'receipt_amount', 'default_currency', 'receipt_currency', 'conversion_rate', 'converted_total'
+]
+
+// Duplicate check + insert/merge as one database transaction (see
+// multiuser-24-receipt-dedupe.sql). If the RPC answers with an error (most
+// likely: the migration hasn't been run on this database yet) the receipt is
+// still saved with a plain insert — a missed duplicate is recoverable, a
+// dropped receipt is not. A network failure is different: the call may have
+// committed, so it is left to throw and the row is retried on the next tick,
+// where the duplicate check recognises it.
+async function ingestReceipt(
+  body: Record<string, unknown>,
+  headers: RestHeaders,
+  options: Record<string, unknown> = {}
+): Promise<IngestResult> {
+  const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ingest_receipt`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ p_receipt: body, p_options: options })
+  })
+  if (resp.ok) return await resp.json() as IngestResult
+  const rpcError = await resp.text()
+  console.error(`ingest_receipt HTTP ${resp.status}: ${rpcError.slice(0, 300)} — falling back to a plain insert`)
+
+  const post = (payload: Record<string, unknown>) => fetch(`${SUPABASE_URL}/rest/v1/receipts`, {
+    method: 'POST',
+    headers: { ...headers, Prefer: 'return=representation' },
+    body: JSON.stringify(payload)
+  })
+  let insertResp = await post(body)
+  if (!insertResp.ok) {
+    const errBody = await insertResp.text()
+    if (!isMissingColumnError(insertResp.status, errBody)) {
+      throw new Error(`Insert HTTP ${insertResp.status}: ${errBody.slice(0, 200)}`)
+    }
+    const legacy = { ...body }
+    for (const column of OPTIONAL_RECEIPT_COLUMNS) delete legacy[column]
+    insertResp = await post(legacy)
+    if (!insertResp.ok) {
+      const retryErrBody = await insertResp.text()
+      throw new Error(`Insert HTTP ${insertResp.status}: ${retryErrBody.slice(0, 200)}`)
+    }
+  }
+  const inserted = await insertResp.json()
+  const receiptId = Array.isArray(inserted) ? inserted[0]?.id : inserted?.id
+  return { action: 'inserted', receipt_id: receiptId ?? null, reason: 'fallback' }
 }
 
 // Each reversal SMS is recorded as its own standalone negative receipt — it
@@ -722,8 +719,11 @@ async function processReversal(
 }
 
 // Shared by processReversal (keyword-gated) and processRow's negative-total
-// cross-check: always inserts the reversal as its own negative receipt, with
-// no lookup against existing receipts and no reversal_of_receipt_id link.
+// cross-check: always records the reversal as its own negative receipt, never
+// linked to or matched against a charge (reversal_of_receipt_id stays null).
+// It does go through the duplicate check, which only ever compares it with
+// other negative receipts: the same refund alert reaching two phones is one
+// refund, not two.
 async function insertReversalOutcome(
   row: SMSInboxRow,
   headers: RestHeaders,
@@ -756,24 +756,7 @@ async function insertReversalOutcome(
     raw_ocr_json: { raw_text: smsText, line_items: [] }
   }
 
-  try {
-    const insertResp = await fetch(`${SUPABASE_URL}/rest/v1/receipts`, {
-      method: 'POST',
-      headers: { ...headers, Prefer: 'return=representation' },
-      body: JSON.stringify(insertBody)
-    })
-    if (!insertResp.ok) {
-      const errBody = await insertResp.text()
-      throw new Error(`Insert HTTP ${insertResp.status}: ${errBody.slice(0, 200)}`)
-    }
-    const inserted = await insertResp.json()
-    const receiptId = Array.isArray(inserted) ? inserted[0]?.id : inserted?.id
-    await markRow(row.id, headers, 'processed', null, receiptId ?? null)
-    return 'processed'
-  } catch (err) {
-    await markRow(row.id, headers, 'failed', `Reversal insert failed: ${err instanceof Error ? err.message : String(err)}`, null)
-    return 'failed'
-  }
+  return saveReceipt(row, headers, insertBody, 'Reversal insert failed')
 }
 
 function isMissingColumnError(status: number, body: string): boolean {
@@ -787,12 +770,4 @@ function isMissingColumnError(status: number, body: string): boolean {
 
 function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, ...extraHeaders } })
-}
-
-// Calendar day (UTC) of a stored or incoming date. The card+same-day duplicate
-// rule used to compare raw strings, which never matched: PostgREST returns
-// '2026-09-27T00:00:00+00:00' where toISOString() gives '...T00:00:00.000Z'.
-function utcDay(value: string | null | undefined): string | null {
-  const t = new Date(value ?? '')
-  return Number.isNaN(t.getTime()) ? null : t.toISOString().slice(0, 10)
 }

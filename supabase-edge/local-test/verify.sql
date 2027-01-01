@@ -16,7 +16,8 @@ with checks(item, ok) as (
                                    where n.nspname = 'public' and p.proname = f)
   from unnest(array['set_receipt_owner','is_visible_receipt','household_peer_ids',
     'current_household_ids','learn_receipt_correction','match_correction_rules',
-    'rename_household_category','create_sms_ingest_token','storage_owner_uuid']) f
+    'rename_household_category','create_sms_ingest_token','storage_owner_uuid',
+    'ingest_receipt','find_receipt_duplicate']) f
   union all
   select 'trigger receipts_set_owner',
          exists (select 1 from pg_trigger where tgname = 'receipts_set_owner')
