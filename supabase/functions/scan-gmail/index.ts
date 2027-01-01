@@ -163,7 +163,7 @@ function headerValue(name: string, headers?: { name: string; value: string }[]):
 const FALLBACK_RATES_TO_SGD: Record<string, number> = {
   SGD: 1, USD: 1.35, EUR: 1.46, GBP: 1.71, AUD: 0.89, CAD: 0.99, JPY: 0.0091,
   CNY: 0.19, HKD: 0.17, INR: 0.016, MYR: 0.29, THB: 0.037, IDR: 0.000083,
-  PHP: 0.023, VND: 0.000053, KRW: 0.00098, AED: 0.37
+  PHP: 0.023, VND: 0.000053, KRW: 0.00098, AED: 0.37, CHF: 1.6
 }
 
 function round2(n: number): number {

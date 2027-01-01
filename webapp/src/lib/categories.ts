@@ -23,7 +23,7 @@ export const EXPENSE_CATEGORIES = [
 
 export const COMMON_CURRENCIES = [
   'SGD', 'USD', 'EUR', 'GBP', 'AUD', 'CAD', 'JPY', 'CNY', 'HKD', 'INR',
-  'MYR', 'THB', 'IDR', 'PHP', 'VND', 'KRW', 'AED'
+  'MYR', 'THB', 'IDR', 'PHP', 'VND', 'KRW', 'AED', 'CHF'
 ] as const
 
 export const DEFAULT_CURRENCY = 'SGD'
