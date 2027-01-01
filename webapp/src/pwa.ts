@@ -11,9 +11,18 @@
 // controllerchange fires the moment the new worker takes over. Reloading then
 // makes both platforms behave the same: pick up the update on next open, not
 // "eventually, if the process happens to restart."
+//
+// It also fires on a first visit, when the newly installed worker claims a page
+// that had none. That isn't an update (the page just came from the network), and
+// reloading there wiped a half-typed sign-in form, so the first claim is ignored.
 if ('serviceWorker' in navigator) {
+  let controlled = Boolean(navigator.serviceWorker.controller)
   let reloading = false
   navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!controlled) {
+      controlled = true
+      return
+    }
     if (reloading) return
     reloading = true
     window.location.reload()
