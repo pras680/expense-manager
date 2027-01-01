@@ -14,19 +14,72 @@ const LLM_API_URL = 'https://api.groq.com/openai/v1/chat/completions'
 const LLM_API_KEY = Deno.env.get('LLM_API_KEY')
 const LLM_MODEL = Deno.env.get('LLM_MODEL') ?? 'qwen/qwen3.6-27b'
 
-// Optional second provider, tried only when the primary call fails outright
-// (network error, non-2xx, or a 2xx response that isn't usable JSON) — this
-// account has already been forced off three LLM providers by outages or
+// Fallback providers, tried in order only when the previous call fails
+// outright (network error, non-2xx, or a 2xx response that isn't usable JSON)
+// — this account has already been forced off three LLM providers by outages or
 // silent model deprecations (see CLAUDE.md), so a single point of failure
 // here has real production history of causing multi-day total outages
 // across all three ingestion paths at once (SMS, Gmail, photo/manual).
-// Unset by default: with no fallback configured, behavior is byte-for-byte
-// identical to before this existed. Must also be OpenAI-compatible with
-// both vision input and json_mode, same requirement as the primary.
-const FALLBACK_LLM_API_URL = Deno.env.get('FALLBACK_LLM_API_URL')
-const FALLBACK_LLM_API_KEY = Deno.env.get('FALLBACK_LLM_API_KEY')
-const FALLBACK_LLM_MODEL = Deno.env.get('FALLBACK_LLM_MODEL')
-const FALLBACK_CONFIGURED = Boolean(FALLBACK_LLM_API_URL && FALLBACK_LLM_API_KEY && FALLBACK_LLM_MODEL)
+//
+// Two sources, in this order:
+//  1. The legacy single fallback: FALLBACK_LLM_API_URL (full
+//     …/chat/completions URL) + FALLBACK_LLM_API_KEY + FALLBACK_LLM_MODEL.
+//  2. The same numbered list ask-spending uses, so one set of secrets covers
+//     both functions: CHAT_LLM_API_KEY_FB<n> + CHAT_LLM_API_URL_FB<n> (the
+//     base …/v1 URL; /chat/completions is appended) + CHAT_LLM_MODEL_FB<n>,
+//     n = 1..9. A model that can't take image input still works for SMS/Gmail
+//     text; set CHAT_LLM_NO_VISION_FB<n>=true to skip it on photo parses
+//     instead of spending a failed call on it.
+// A partial set for any entry is skipped. With none configured, behavior is
+// identical to before this existed. Note a second key on the SAME Groq
+// account is no help: Groq's limits are per organization, so its keys share
+// one budget — a fallback must be a different account or provider.
+interface FallbackProvider {
+  name: string
+  apiUrl: string
+  apiKey: string
+  model: string
+  vision: boolean
+}
+
+const MAX_NUMBERED_FALLBACKS = 9
+
+function loadFallbackProviders(): FallbackProvider[] {
+  const providers: FallbackProvider[] = []
+  const legacyUrl = Deno.env.get('FALLBACK_LLM_API_URL')
+  const legacyKey = Deno.env.get('FALLBACK_LLM_API_KEY')
+  const legacyModel = Deno.env.get('FALLBACK_LLM_MODEL')
+  if (legacyUrl && legacyKey && legacyModel) {
+    providers.push({ name: 'fallback', apiUrl: legacyUrl, apiKey: legacyKey, model: legacyModel, vision: true })
+  }
+  for (let n = 1; n <= MAX_NUMBERED_FALLBACKS; n++) {
+    const apiKey = Deno.env.get(`CHAT_LLM_API_KEY_FB${n}`)
+    if (!apiKey) continue
+    const baseUrl = Deno.env.get(`CHAT_LLM_API_URL_FB${n}`)
+    const model = Deno.env.get(`CHAT_LLM_MODEL_FB${n}`)
+    if (!baseUrl || !model) {
+      console.warn(`parse-receipt: CHAT_LLM_API_KEY_FB${n} is set but CHAT_LLM_API_URL_FB${n}/CHAT_LLM_MODEL_FB${n} are not; fallback ${n} skipped`)
+      continue
+    }
+    providers.push({
+      name: `fb${n}`,
+      apiUrl: toChatCompletionsUrl(baseUrl),
+      apiKey,
+      model,
+      vision: (Deno.env.get(`CHAT_LLM_NO_VISION_FB${n}`) ?? '').toLowerCase() !== 'true'
+    })
+  }
+  return providers
+}
+
+// ask-spending's secrets hold the base URL (…/v1) because LangChain appends
+// the path itself; tolerate a full URL too in case one was pasted that way.
+function toChatCompletionsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.replace(/\/+$/, '')
+  return trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`
+}
+
+const FALLBACK_PROVIDERS = loadFallbackProviders()
 
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')
@@ -170,21 +223,34 @@ serve(async (req) => {
       // a fallback provider's own limits aren't what that table tracks.
       recordGroqQuota: true
     })
-    let triedFallback = false
+    // Remembered across attempts so that if everything fails and any provider
+    // was rate limited, the caller still gets a 429 (the webapp's cooldown
+    // screen) rather than whatever unrelated error the last fallback gave.
+    let rateLimited = result.ok ? null : result.status === 429 ? result : null
+    const attempted: string[] = []
 
-    if (!result.ok && FALLBACK_CONFIGURED) {
-      console.error(`Primary LLM call failed (${result.status}): ${result.detail.slice(0, 300)} — retrying with fallback provider.`)
-      triedFallback = true
+    for (const fb of FALLBACK_PROVIDERS) {
+      if (result.ok) break
+      if (image_base64 && !fb.vision) continue
+      console.error(`LLM call failed (${result.status}): ${result.detail.slice(0, 300)} — retrying with fallback provider ${fb.name}.`)
+      attempted.push(fb.name)
       // reasoning_effort is a qwen/Groq-specific knob, not a general
-      // OpenAI-compatible field — omitted for the fallback since we don't
+      // OpenAI-compatible field — omitted for fallbacks since we don't
       // know whether that provider even recognizes it.
-      result = await callLLMProvider(FALLBACK_LLM_API_URL!, FALLBACK_LLM_API_KEY!, FALLBACK_LLM_MODEL!, basePayload, {
+      result = await callLLMProvider(fb.apiUrl, fb.apiKey, fb.model, basePayload, {
         includeReasoningEffort: false
       })
+      if (!result.ok && result.status === 429 && !rateLimited) rateLimited = result
+    }
+
+    if (!result.ok && rateLimited && result.status !== 429) {
+      // Keep the primary's Retry-After (only it is parsed) when it's the one
+      // that was rate limited.
+      result = rateLimited
     }
 
     if (!result.ok) {
-      console.error(`LLM request failed${triedFallback ? ' (fallback also failed)' : ''}: ${result.detail}`)
+      console.error(`LLM request failed${attempted.length ? ` (fallbacks also failed: ${attempted.join(', ')})` : ''}: ${result.detail}`)
       // The status alone is safe to return and is the difference between
       // "you are rate limited / out of quota" (429) and a real fault, which is
       // otherwise indistinguishable from outside the function's logs.
@@ -325,7 +391,7 @@ type LLMResult =
 
 // One call to one OpenAI-compatible chat-completions endpoint, normalizing
 // every failure mode (transport error, non-2xx, empty content, unparseable
-// JSON) into one result shape so the caller can try a second provider
+// JSON) into one result shape so the caller can try further providers
 // without duplicating any of this logic.
 async function callLLMProvider(
   apiUrl: string,
