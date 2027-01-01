@@ -8,6 +8,12 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#0b0c10" />
+    <!-- Runtime config. Empty here (dev and any build that bakes VITE_* in);
+         the container image fills these two at start-up from SUPABASE_URL /
+         SUPABASE_ANON_KEY (docker/prod/40-runtime-config.sh), so one image
+         can run against any backend. Read by src/lib/env.ts. -->
+    <meta name="billskills-supabase-url" content="" />
+    <meta name="billskills-supabase-anon-key" content="" />
     <!-- Applies the stored theme before the first paint, so the page never
          flashes the default theme on the way to the chosen one. The key and
          the light-theme list mirror src/lib/theme.ts; an unknown value just

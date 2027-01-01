@@ -1,0 +1,171 @@
+name: Webapp CI
+
+# Every pull request and every push to main: lint, type-check, build the
+# production image, then run the Playwright suite against that image with a
+# throwaway local Supabase as its backend. Nothing here touches the live
+# Supabase project and no repository secret is needed for the tests.
+# On main, the image that passed is pushed to GHCR (same bytes, no rebuild).
+
+on:
+  pull_request:
+    paths-ignore: ['ExpenseManager/**', 'ios-app/**', 'notebooks/**']
+  push:
+    branches: [main]
+    paths-ignore: ['ExpenseManager/**', 'ios-app/**', 'notebooks/**']
+  workflow_dispatch:
+
+concurrency:
+  group: webapp-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}-webapp
+  # Throwaway account on the CI-local database; it exists only for the run.
+  TEST_USER_EMAIL: ci-e2e@example.com
+  TEST_USER_PASSWORD: ci-e2e-local-Passw0rd
+  CI_INVITE_CODE: ci-invite-code
+
+jobs:
+  check:
+    name: Lint and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webapp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run build
+
+  e2e:
+    name: End-to-end on the production image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the production image
+        run: docker build -t billskills-webapp:ci webapp
+
+      # ---- Backend: local Supabase with the live structure, no data --------
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Start local Supabase
+        run: supabase start -x studio,imgproxy,realtime,logflare,vector
+
+      - name: Load the schema baseline
+        env:
+          SCHEMA_DUMP: supabase-edge/local-test/schema-baseline.sql
+        run: supabase-edge/local-test/load-local.sh
+
+      - name: Export the local API URL and anon key
+        run: |
+          supabase status -o env > /tmp/supabase.env
+          api_url=$(grep '^API_URL=' /tmp/supabase.env | cut -d= -f2- | tr -d '"')
+          anon_key=$(grep '^ANON_KEY=' /tmp/supabase.env | cut -d= -f2- | tr -d '"')
+          [ -n "$api_url" ] && [ -n "$anon_key" ] || { echo "Could not read API_URL / ANON_KEY from supabase status" >&2; exit 1; }
+          echo "VITE_SUPABASE_URL=$api_url" >> "$GITHUB_ENV"
+          echo "VITE_SUPABASE_ANON_KEY=$anon_key" >> "$GITHUB_ENV"
+
+      - name: Serve the edge functions
+        run: |
+          # No LLM or Gmail keys: the parser and Gmail functions fail closed.
+          echo "SIGNUP_INVITE_CODE=$CI_INVITE_CODE" > /tmp/functions.env
+          nohup supabase functions serve --env-file /tmp/functions.env > /tmp/functions.log 2>&1 &
+
+      - name: Register the test account
+        run: |
+          body=$(printf '{"invite_code":"%s","email":"%s","password":"%s","display_name":"CI"}' \
+            "$CI_INVITE_CODE" "$TEST_USER_EMAIL" "$TEST_USER_PASSWORD")
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /tmp/register.json -w '%{http_code}' -X POST \
+              "$VITE_SUPABASE_URL/functions/v1/register-user" \
+              -H "Content-Type: application/json" \
+              -H "apikey: $VITE_SUPABASE_ANON_KEY" \
+              -H "Authorization: Bearer $VITE_SUPABASE_ANON_KEY" \
+              -d "$body" || true)
+            case "$code" in
+              2??) echo "Registered on attempt $attempt"; exit 0 ;;
+            esac
+            echo "attempt $attempt: HTTP $code"; sleep 4
+          done
+          echo "register-user never succeeded:" >&2; cat /tmp/register.json >&2 || true
+          echo "--- functions log ---" >&2; tail -50 /tmp/functions.log >&2 || true
+          exit 1
+
+      # ---- App under test: the image itself, configured at runtime ---------
+      - name: Run the image
+        run: |
+          docker run -d --name webapp -p 8080:8080 \
+            -e SUPABASE_URL="$VITE_SUPABASE_URL" \
+            -e SUPABASE_ANON_KEY="$VITE_SUPABASE_ANON_KEY" \
+            billskills-webapp:ci
+          for i in $(seq 1 30); do
+            curl -fs http://localhost:8080/healthz > /dev/null && break
+            sleep 1
+          done
+          curl -fs http://localhost:8080/healthz
+          # What Vercel used to guarantee: SPA fallback and cache headers.
+          curl -fsI http://localhost:8080/reports/category/Food | grep -i '^cache-control: no-cache'
+          curl -fsI http://localhost:8080/sw.js | grep -i '^cache-control: no-cache'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/assets/missing.js)" = 404
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install test dependencies
+        working-directory: webapp
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Playwright
+        working-directory: webapp
+        env:
+          E2E_BASE_URL: http://localhost:8080
+        run: npx playwright test
+
+      - name: Container and function logs
+        if: failure()
+        run: |
+          docker logs webapp || true
+          tail -200 /tmp/functions.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report
+          path: |
+            webapp/playwright-report
+            webapp/test-results
+            webapp/e2e-artifacts
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # ---- Publish: only main, only after the suite passed -----------------
+      - name: Push the tested image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          image=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag billskills-webapp:ci "$image:${{ github.sha }}"
+          docker tag billskills-webapp:ci "$image:main"
+          docker push "$image:${{ github.sha }}"
+          docker push "$image:main"
