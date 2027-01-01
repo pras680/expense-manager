@@ -200,3 +200,13 @@ browser, paste the code back); the login is kept in `claude-home` until
 
 Changes to `webapp/docker/**` only take effect after you rebuild/restart, and
 Claude cannot edit them from inside, so review any diff there yourself.
+
+### Letting the claude.ai chat run tests (`run-queue.sh`)
+
+The chat session has no Docker. Start `webapp/docker/run-queue.sh` in a
+Terminal tab and leave it running: the chat drops one-line requests
+(`test drill-down`, `shots`, `prod`, `doctor`) into
+`webapp/e2e-artifacts/queue/*.req`, the runner executes `docker/e2e.sh` with
+them, and writes `<id>.log` and `<id>.exit` for the chat to read. Only those
+four subcommands and plain test-name arguments are accepted; nothing in a
+request is evaluated by the shell. Ctrl-C stops it.

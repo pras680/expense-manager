@@ -156,15 +156,20 @@ All three converge on the same `receipts` table and the same shape.
   `parse-receipt` as base64 for vision parsing — in parallel with the
   upload.
 - `AddReceiptPage`'s `handleSubmit` calls `findDuplicateForMerge`
-  (`supabaseClient.ts`) before saving — same household/user-scoped,
-  total±$0.01/date±24h/merchant-or-card duplicate check as the two
-  unattended pipelines below. Unlike those two, a match here doesn't merge
-  silently: the user is shown which existing receipt it matches and picks
-  **"Merge into it"** (`mergeIntoReceipt`) or **"Keep as a separate
-  receipt"** (falls through to a plain `insertReceipt`) — a photo/PDF is
-  richer than an SMS/Gmail candidate but not infallible, and a wrong silent
-  merge is harder to notice than a wrong new row. See Duplicate detection
-  and merging for the full rule.
+  (`supabaseClient.ts` → the `find_receipt_duplicate` RPC) before saving —
+  the same database rule the two unattended pipelines below use. Unlike
+  those two, a match here doesn't merge silently: the user is shown which
+  existing receipt it matches and picks **"Merge into it"**
+  (`mergeIntoReceipt`) or **"Keep as a separate receipt"**
+  (`saveNewReceipt(input, 'separate')`) — a photo/PDF is richer than an
+  SMS/Gmail candidate but not infallible, and a wrong silent merge is harder
+  to notice than a wrong new row. The prompt has three wordings: an SMS/email
+  import of the same charge ("Looks like a duplicate"), an earlier
+  photo/manual entry — the same paper scanned twice ("Already saved?"), and
+  a `weak` match where only amount and day agree ("Same purchase?"). With no
+  match the save goes through `saveNewReceipt(input)` → `ingest_receipt`,
+  which re-checks inside the write itself. See Duplicate detection and
+  merging for the full rule.
 
 ### 2. SMS (iOS Shortcut → `receive-sms` → `sms_inbox` → `process-sms-inbox` cron)
 
@@ -234,6 +239,15 @@ All three converge on the same `receipts` table and the same shape.
   time-sensitive than SMS, and this project has hit rate/quota limits with
   three different LLM providers already. The You → Gmail import
   "Scan now" button runs the same function immediately for just the caller.
+- **Refund emails are kept as negative receipts**, same as reversal SMS:
+  `parse-receipt` returns a negative total for a refund/reversal, and a
+  subject line saying refund/reversed/chargeback forces the sign if the
+  parser missed it (subject only — receipt bodies routinely mention a
+  "refund policy"). Not linked to the original charge, and the duplicate
+  check only compares a refund with other refunds, so a purchase and its
+  refund are always two rows. Before this, any email with a total ≤ 0 was
+  dropped as "no merchant or amount", and `refund`/`refunded`/`reversed`
+  weren't in `QUERY_TERMS`, so refunds that only came by email were lost.
 - Search query (`QUERY_TERMS`) is a short list of common single words
   (`receipt`, `payment`, `confirmed`, `paynow`, ...), OR'd together, minus
   `-category:promotions -category:social -category:forums`. **Deliberately
@@ -281,19 +295,26 @@ All three converge on the same `receipts` table and the same shape.
   Groq already). **Any replacement model needs both image input and JSON
   mode** — the webapp's camera path and the raw-text backfill script both
   depend on vision; a text-only model breaks them without an obvious error.
-- **Optional fallback provider**: set `FALLBACK_LLM_API_URL` +
-  `FALLBACK_LLM_API_KEY` + `FALLBACK_LLM_MODEL` (all three, or none — a
-  partial set is treated as unconfigured) and a failed primary call
-  (network error, non-2xx, or a 2xx response that isn't usable JSON)
-  retries once against this second OpenAI-compatible endpoint before
-  giving up. Added after a real multi-day outage where Groq silently
+- **Optional fallback providers**: a failed primary call (network error,
+  non-2xx, or a 2xx response that isn't usable JSON) is retried against
+  each configured fallback in order until one succeeds. Two sources: the
+  legacy single `FALLBACK_LLM_API_URL` (full `…/chat/completions` URL) +
+  `FALLBACK_LLM_API_KEY` + `FALLBACK_LLM_MODEL`, then the **same numbered
+  list ask-spending uses** — `CHAT_LLM_API_KEY_FB<n>` +
+  `CHAT_LLM_API_URL_FB<n>` (base `…/v1`; `/chat/completions` is appended) +
+  `CHAT_LLM_MODEL_FB<n>`, n = 1..9 — so one set of secrets covers chat and
+  receipt parsing. A partial set is skipped. Set
+  `CHAT_LLM_NO_VISION_FB<n>=true` for a text-only model so photo parses
+  skip it (it still serves SMS/Gmail text). If every provider fails and any
+  of them was rate limited, the function still returns 429 (the webapp's
+  cooldown screen). Added after a real multi-day outage where Groq silently
   deprecated the pinned model and every ingestion path (SMS, Gmail,
-  photo/manual) failed identically with no independent path to recover —
-  see `callLLMProvider`/`FALLBACK_CONFIGURED` in `parse-receipt/index.ts`.
-  Same vision+JSON-mode requirement as the primary. Unset by default;
-  behavior is unchanged with no fallback configured. `reasoning_effort`
-  (a qwen/Groq-specific field) is only sent to the primary — the fallback
-  provider is not assumed to recognize it.
+  photo/manual) failed identically — see `loadFallbackProviders` in
+  `parse-receipt/index.ts`. A second key on the same Groq account is **not**
+  a fallback: Groq limits are per organization, so its keys share one
+  budget. `reasoning_effort` (a qwen/Groq-specific field) is only sent to
+  the primary. Only the primary's quota is recorded for the Add Receipt
+  meters.
 - `max_tokens: 4000` — empirically the ceiling for this account; `8000`
   causes Groq to reject the request outright with 413. Don't raise this
   without a live regression test against real content first (this exact
@@ -378,126 +399,170 @@ Scope, matching the duplicate-check precedent: household-scoped (`current_househ
 
 ## Duplicate detection and merging
 
-Runs in all three ingestion paths now — `process-sms-inbox`, `scan-gmail`,
-and `AddReceiptPage` (via `findDuplicateForMerge`/`mergeIntoReceipt` in
-`supabaseClient.ts`) — structurally identical logic in each, not shared code
-(no `_shared/`
-directory exists for Edge Functions in this repo, and the webapp is a
-different runtime entirely). The webapp's copy is a client-side port of the
-same rule, relying on RLS instead of an explicit `household_id`/`user_id`
-filter to get the same scoping (see below).
+**One implementation, in the database** (`supabase-edge/multiuser-24-receipt-dedupe.sql`).
+All three ingestion paths — `process-sms-inbox`, `scan-gmail`, and
+`AddReceiptPage` (via `findDuplicateForMerge`/`saveNewReceipt`/
+`mergeIntoReceipt` in `supabaseClient.ts`) — build the receipt's insert body
+and hand it to the same RPCs; none of them carries its own copy of the rule
+any more:
 
-Scope is always **per-household** (falling back to per-user only if the
-owner has no household) — **never across households.** A receipt forwarded
-to two household members is legitimately two records; two different
-households' coincidentally-identical purchases must never suppress each
-other. In the edge functions this is enforced by filtering on
-`household_id`/`user_id` before any content comparison, not by RLS (the
-check runs with the service-role key, which bypasses RLS entirely — the
-household scoping is a deliberate choice in the query, not a security
-boundary). In the webapp, RLS itself provides the scoping (the query runs as
-the signed-in user, which only ever sees own + household rows).
+- **`ingest_receipt(p_receipt, p_options)`** — the only way a new receipt is
+  saved. Takes a per-household advisory lock, looks for a duplicate, then
+  merges, skips or inserts, all in one transaction. Returns
+  `{ action: 'inserted'|'merged'|'skipped', receipt_id, reason, match }`.
+- **`find_receipt_duplicate(p_receipt)`** — the read-only half, for Add
+  Receipt's confirmation prompt.
+- `receipt_duplicate_candidates` (the rule; its `signals` column says which
+  parts matched), `merge_receipt_payload` (the merge),
+  `receipt_merchant_score`, `receipt_merchant_is_bank`, and
+  `receipt_duplicate_report()` (a read-only audit of pairs already in the
+  table, with a `why` column — SQL editor only).
 
-A candidate is flagged a duplicate if, within the same scope:
+They replaced three hand-kept copies doing "SELECT for a match, then INSERT"
+as separate HTTP calls. That design let real duplicates through; each of
+these was a hole, and each has a test:
 
-1. **Total** matches within ±$0.01, **and**
-2. **Date** matches within ±24 hours (overlapping windows to tolerate an
-   email arriving a day after its SMS counterpart), **and**
-3. Either:
-   - **Merchant text** overlaps (case-insensitive exact match or substring
-     either direction), **or**
-   - **`card_bank` + `card_last4` match exactly** AND the date matches
-     **exactly** (not the ±24h window) — added after a real miss where the
-     SMS import named the actual merchant ("Transit") and the Gmail import
-     named the bank instead ("UOB") for the same charge; merchant text
-     disagrees across sources more often than expected, and a matching card
-     on the same calendar day is an independently strong signal on its own.
+- **The cron race.** `process-sms-inbox` and `scan-gmail` both run on the
+  same `*/15` tick. An SMS and the email for the same charge were parsed side
+  by side; each looked before the other had inserted; both inserted. The
+  advisory lock is the fix — do not move the check back out of the
+  transaction that does the write.
+- **A merge erased the next check's keys.** An email merged into an
+  unreviewed SMS row overwrote `card_last4`/`card_bank` with the email's
+  NULLs and replaced the merchant, so the second phone's copy of the alert
+  matched on neither. A merge now keeps card details the incoming side lacks
+  and keeps the replaced text in `merged_from`.
+- **Card rule needed the identical stored day.** `receipts.date` is a `date`.
+  One source storing the local day and the other the UTC day (any purchase
+  between 00:00 and 08:00 SGT) are a day apart.
+- **Totals compared only after conversion.** The same USD 20.00 converted on
+  two days differs by more than a cent.
+- **Merchant had to be a substring** ("NTUC FP-XTRA" vs "FairPrice Xtra").
+- **Reversal SMS had no check at all**; **Add Receipt ignored existing
+  photo/manual rows** (the same paper scanned twice).
 
-"Same date" in the card rule means the same **UTC calendar day**, compared
-via a `utcDay()` helper in each of the three copies — never by comparing the
-raw date strings. It used to be `r.date === normalizedDate`, which never
-matched anything: PostgREST returns `2026-09-27T00:00:00+00:00` where
-`toISOString()` gives `2026-09-27T00:00:00.000Z`, so the card rule was dead
-code in all three paths until that was fixed.
+Scope is always **per-household** (per-user only if the owner has no
+household) — **never across households.** The functions are
+`SECURITY INVOKER`: an edge function (service_role, bypasses RLS) is scoped by
+the `household_id`/`user_id` it puts in the payload; the webapp sends neither
+and RLS limits it to the caller's own + household rows, so a housemate's
+private receipt is never matched or revealed.
 
-When several rows match, the merging paths (`scan-gmail`,
-`findDuplicateForMerge`) prefer an **unreviewed** one, then the closest in
-time — two thin copies of one charge can coexist (e.g. two SMS alerts), and
-the copy still waiting for review is the one a richer source should
-complete. A webapp merge is announced on the receipts list (a notice with a
-link to the merged receipt, passed via router state), since the new data
-lands on an existing row and would otherwise be invisible.
+### The rule
 
-Currency is not separately compared — `total` here is always the *converted*
-total in the owner's `default_currency`.
+An existing receipt is the same charge as the incoming one when, in scope:
 
-### Merging instead of dropping the richer side
+1. **Same sign** — a refund never matches a charge, and
+2. **Same amount** — `total` within 0.01, **or** the original-currency
+   amounts (`raw_ocr_json.receipt_amount`/`receipt_currency`) within 0.01,
+   **or**, when the two sides are in *different* currencies, totals within 4%
+   (an SMS in USD vs an email showing what the bank billed in SGD), and
+3. **Date within one day**, and
+4. **Something identifying**:
+   - the **same message text on the same day** (the same alert on two
+     phones) — enough on its own, whatever the parser made of it; or
+   - **merchant**: same name or one contains the other, ignoring case,
+     punctuation and spacing (`receipt_merchant_score` = 3); or
+   - **card**: same `card_last4`, **and** one side's merchant isn't a real
+     merchant name — blank, "unknown", or just the bank
+     (`receipt_merchant_is_bank`: matches either row's `card_bank` or a known
+     bank name). Two real, different names on one card for one amount are
+     two purchases: "TIPSY COW Singapore SGP" vs "PESHWAIS PTE LTD" was a
+     real false positive before this condition existed; or
+   - between two *different kinds* of source only: one shared distinctive
+     word in the merchant (score 1). The FX allowance in (2) needs merchant
+     score 3 or the card.
 
-A duplicate match used to always mean "discard the incoming candidate." Now
-each source has a richness rank — `sms` (0) < `gmail` (1) < `manual`/`photo`
-(2, tied: both are typed or confirmed by a person right in the form,
-image or not) — and a match only gets discarded outright when the *existing*
-row is already equal-or-richer than the incoming candidate. When the
-existing row is strictly less rich, the incoming candidate is **merged into
-it** instead of creating a second record:
+"Kind of source" is sms / gmail / manual-or-photo, and a receipt counts as
+holding every kind it has absorbed (`source` plus `merged_from[].source`).
+When the incoming kind is one the receipt **already holds**, the rule is
+stricter, because the one-day allowance exists for cross-source clock skew,
+not for the same alert twice:
 
-- **`process-sms-inbox`**: never merges anything — `sms` is rank 0, the
-  floor, so an incoming SMS can never be strictly richer than whatever it
-  matched. Its duplicate guard is unchanged: a match is always a plain skip.
-- **`scan-gmail`**: merges into an existing `sms`-sourced match
-  (`mergeIntoExistingReceipt`). A match against an existing `gmail` or
-  `manual`/`photo` row is still a plain skip — gmail doesn't outrank either.
-- **`AddReceiptPage`**: on a match against an existing `sms`- or
-  `gmail`-sourced row, the save pauses and the user is asked to confirm —
-  **"Merge into it"** calls `mergeIntoReceipt`, **"Keep as a separate
-  receipt"** falls through to a plain `insertReceipt` instead. This is also
-  what closes the old "no duplicate check on this path" gap — manual/photo
-  entry now runs the same guard; it just asks before folding one receipt
-  into another; unlike the two unattended pipelines, this is the one path
-  where a person is right there to confirm.
+- SMS vs a receipt that already holds an SMS: **same day**, and merchant
+  score 3 or card. This is what keeps a daily identical charge (the same
+  bus fare, the same lunch) from being swallowed by yesterday's.
+- email vs email: merchant score 3 within one day, or card on the same day.
 
-Merging itself branches on whether the *existing* row has been reviewed
-(`reviewed_at`):
+Known limits, both unchanged from before: two *different* SMS for the same
+merchant, amount and day are treated as one charge (two identical coffees
+on one card on one day → the second is skipped); and two emails from the
+same merchant for the same amount on consecutive days are treated as one
+(order confirmation + next-day invoice is the case that rule is for).
 
-- **Not yet reviewed** (`reviewed_at is null`): the incoming candidate wins
-  outright — structured fields (merchant, category, currency, card info,
-  total/date, `source`) AND `raw_ocr_json`'s own content (raw text, line
-  items, receipt amount), exactly as if that source had been the first to
-  import it. This is safe because nobody has confirmed the old, thinner
-  values yet. The webapp's version of this branch is what makes a photo/PDF
-  upload's own OCR transcription become the merged receipt's raw text
-  instead of the original SMS/email body staying behind under a "merged"
-  label — a real bug (`mergeRawOcrJson` always kept the *existing* row's
-  raw content, even here) until it was fixed alongside adding the
-  confirmation step below.
-- **Already reviewed**: the existing row's structured fields are left
-  completely untouched — a human already confirmed them, and a later,
-  richer source doesn't get to silently overturn that. Only non-interpretive
-  *raw content* is folded in: the incoming source's raw text/line items
-  (appended into `raw_ocr_json.merged_from`, never overwriting the original),
-  a `file_url`/receipt image if the existing row didn't already have one,
-  and the incoming `comment`/derivation note appended (not replacing) the
-  existing comment.
+A match that satisfies 1–3 but has **nothing identifying** is `weak`. Weak
+matches are only ever shown to a person (Add Receipt); nothing unattended
+acts on them.
 
-In both branches, `raw_ocr_json.merged_from` accumulates one entry per merge
-(`{ source, ref, merged_at }`, `ref` being the Gmail message id where
-applicable) — this is also the idempotency guard: `scan-gmail` re-lists
-messages inside its overlapping lookback window on every run, so the same
-email can be handed to the merge path more than once, and a `merged_from`
-entry already carrying that message id makes a repeat call a no-op rather
-than double-appending the same comment/raw text.
+Candidates are ordered best-fit first: strong before weak, nearest day,
+an equal-or-richer receipt before a thinner one, unreviewed before reviewed,
+most identifiers in common.
 
-A merge is treated as a success, not a finding — `scan-gmail` does not write
-a `gmail_scan_log` row for it (that log is deliberately a "what went wrong"
-list; a merge is the opposite). The two unattended pipelines still merge
-silently — no person is present to ask. `AddReceiptPage` is the one path
-with someone right there in the form, so it asks first instead: see the
-confirmation step in "Manual / photo / PDF" above.
+### What happens on a match
 
-A failed duplicate check (a network error, an unexpected response shape)
-must never block a legitimate save in any of the three paths — same
-fail-open convention as everywhere else in this file: a missed duplicate is
-recoverable, a dropped or wrongly-blocked real receipt is not.
+Each source has a richness rank — `sms` (0) < `gmail` (1) < `manual`/`photo`
+(2). `ingest_receipt` in its default `auto` mode takes the best **strong**
+candidate:
+
+- it is **thinner** than the incoming receipt → **merge** into it;
+- it is **equal or richer** → **skip** (the charge is already represented;
+  `never_skip` turns this into an insert, for a person's own save).
+
+So: `process-sms-inbox` never merges (nothing is thinner than an SMS) — a
+match is a skip, recorded on the `sms_inbox` row as `Likely duplicate of
+"<merchant>"`. `scan-gmail` merges into an SMS-created receipt and skips
+against another email/photo/manual one (logged to `gmail_scan_log` as before;
+a merge is a success and is not logged). `AddReceiptPage` asks first — see
+"Manual / photo / PDF" above — then calls mode `merge` or `separate`.
+
+`merge_receipt_payload` branches on the existing row:
+
+- **Not reviewed and the incoming source is richer**: the incoming read wins
+  outright — structured fields, `source`, and `raw_ocr_json` — exactly as if
+  it had arrived first, **except** card details it doesn't have, which are
+  kept, and — for an unattended import — the **date**, which stays the
+  existing row's (an email a day off must not drag yesterday's receipt onto
+  today, where it would swallow today's own SMS for an identical charge).
+  `reviewed_at` comes from the payload (the webapp sets it: that save is the
+  review, and its date wins too; an email leaves it null).
+- **Otherwise** (reviewed, or the incoming source is no richer): the existing
+  row's fields are left completely untouched. Only raw content is attached —
+  a `file_url` if there was none, the comment appended as
+  `[Also seen via …]`.
+
+Either way one entry is appended to `raw_ocr_json.merged_from` carrying the
+text of the side that did *not* become the receipt's own `raw_text`
+(`{ source, ref, merged_at, raw_text, line_items?, merged_by?, merged_ref? }`),
+so a merge never loses information and later arrivals can still be matched
+against it. `ref`/`merged_ref` is the Gmail message id and is the idempotency
+guard: `scan-gmail` re-lists its lookback window every run, and a message id
+already on a row or in a `merged_from` entry anywhere in the household makes
+the call a no-op (`reason: 'already_imported'`). Ownership columns
+(`user_id`, `household_id`) are never changed by a merge.
+
+### Failure handling
+
+Still fail-open, but the line moved. If the RPC *answers with an error* (in
+practice: `multiuser-24` hasn't been run on that database), each caller
+falls back to the plain insert it used before — no duplicate check, nothing
+dropped. If the call *fails on the network* in an edge function, it is left
+to fail and retry: the transaction may have committed, and the retry's
+duplicate check recognises the message. `findDuplicateForMerge` returning an
+error reads as "no duplicate".
+
+### Tests
+
+`supabase-edge/tests/run-dedupe-tests.sh` — local/CI databases only. Applies
+the migration, runs `dedupe.test.sql` (every rule above, inside one
+rolled-back transaction, with RLS really in force for the webapp cases), then
+a real two-connection race: an SMS and its email loaded simultaneously must
+end as one receipt. Works against the local Supabase container, or any
+throwaway Postgres via `DEDUPE_TEST_DATABASE_URL` (+ `DEDUPE_TEST_BOOTSTRAP=1`
+to load `supabase-shim.sql` and the schema baseline first — this is what CI
+does). **Change the rule → add the case there first.**
+
+Currency is otherwise not compared — `total` is always the *converted* total
+in the owner's `default_currency`.
 
 ## Currency conversion
 
@@ -577,9 +642,10 @@ column + a fixed max), deliberately: `sms_inbox` rows and
 `gmail_scan_log` rows. In both: a genuine failure counts against the budget
 and eventually gives up silently; a 429 (provider rate limit) never counts,
 because it's a statement about timing, not about whether the content is
-valid. A failed duplicate-check call never blocks a legitimate insert — it
-fails open, on the reasoning that a missed duplicate is recoverable, a
-dropped real receipt is not.
+valid. A duplicate check that errors never blocks a legitimate insert — the
+caller falls back to a plain insert, on the reasoning that a missed
+duplicate is recoverable, a dropped real receipt is not (details under
+Duplicate detection and merging → Failure handling).
 
 ## Webapp UI: themes, navigation, drill-down
 
@@ -666,11 +732,30 @@ Edge Function source lives *only* in `supabase/functions/` — a second copy
 under `supabase-edge/` existed once, drifted from the real one, and was
 deleted; don't recreate that split.
 
+### Webapp image and CI (moving off Vercel)
+
+Hosting is moving from Vercel to a Contabo VPS running k3s; see
+`deploy/README.md` for current status (Vercel serves production until the
+cutover there). Two rules that follow from it:
+
+- **Supabase config is runtime, not build time, in the container image.**
+  `webapp/Dockerfile` bakes in no `VITE_*` values; at start-up
+  `docker/prod/40-runtime-config.sh` fills two `<meta name="billskills-...">`
+  tags in `index.html` from `SUPABASE_URL`/`SUPABASE_ANON_KEY`, and
+  `src/lib/env.ts` reads those first, falling back to `import.meta.env`
+  (vite dev, Vercel). Don't read `import.meta.env.VITE_SUPABASE_*` anywhere
+  else, or that code path breaks in the image only.
+- **CI (`.github/workflows/webapp-ci.yml`) is the test gate**: it runs the
+  Playwright suite against the built image with a local Supabase loaded from
+  `supabase-edge/local-test/schema-baseline.sql`. A schema migration applied
+  to live needs that baseline refreshed in the same PR, or CI tests against
+  the old structure.
+
 Current secrets per function:
 
 | Function | Secrets |
 |---|---|
-| `parse-receipt` | `LLM_API_KEY`, optional `LLM_MODEL`, optional `REQUIRE_AUTH`, optional `FALLBACK_LLM_API_URL`/`FALLBACK_LLM_API_KEY`/`FALLBACK_LLM_MODEL` |
+| `parse-receipt` | `LLM_API_KEY`, optional `LLM_MODEL`, optional `REQUIRE_AUTH`, optional `FALLBACK_LLM_API_URL`/`FALLBACK_LLM_API_KEY`/`FALLBACK_LLM_MODEL`, optional `CHAT_LLM_API_KEY_FB<n>`/`CHAT_LLM_API_URL_FB<n>`/`CHAT_LLM_MODEL_FB<n>`/`CHAT_LLM_NO_VISION_FB<n>` (shared with ask-spending) |
 | `receive-sms` | per-user tokens (`sms_ingest_tokens`); `SMS_INGEST_SECRET`/`LEGACY_SMS_USER_ID` only as a migration-window fallback |
 | `process-sms-inbox` | none beyond the injected service role |
 | `scan-gmail` | Gmail OAuth secrets, reads Vault for refresh tokens |
@@ -714,8 +799,8 @@ Current secrets per function:
   down SMS, Gmail, and photo/manual imports simultaneously — it shows up as
   `parse-receipt` returning `upstream_status: 404` (not 429/5xx). Check the
   function's logs for the exact Groq error body, confirm the model still
-  exists, and update `LLM_MODEL` — or configure `FALLBACK_LLM_API_URL`/
-  `FALLBACK_LLM_API_KEY`/`FALLBACK_LLM_MODEL` so a repeat of this fails over
+  exists, and update `LLM_MODEL` — or configure a fallback (`CHAT_LLM_*_FB<n>` or
+  `FALLBACK_LLM_*`) so a repeat of this fails over
   automatically instead of going down completely. Stuck `sms_inbox` rows
   from an outage like this recover via You → SMS → View processing
   log's "Retry all," not by re-forwarding anything.
@@ -743,9 +828,12 @@ duplicate check and created duplicates that had to be cleaned up again.
   workarounds — most of this app's bugs so far have been backend logic
   issues (schema gaps, dedup scope, retry accounting), not UI issues.
 - When changing shared logic that's mirrored in multiple places (currency
-  conversion, category lists, duplicate detection), check whether the other
-  copies need the same fix — there is no shared module between the Edge
-  Functions, so drift is the default failure mode, not the exception.
+  conversion, category lists), check whether the other copies need the same
+  fix — there is no shared module between the Edge Functions, so drift is
+  the default failure mode, not the exception. Duplicate detection is the
+  one piece that was moved out of that trap: it lives only in the database
+  (`multiuser-24-receipt-dedupe.sql`) — change it there, with a test, never
+  by re-adding a check to a caller.
 
 ## Agent skills
 
