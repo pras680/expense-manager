@@ -55,9 +55,11 @@ Why a dump and not the numbered migrations: no migration creates `receipts`
    ```bash
    cp supabase/functions/.env.local-test.example supabase/functions/.env.local-test
    # edit: set SIGNUP_INVITE_CODE to anything
-   supabase functions serve --env-file supabase/functions/.env.local-test
+   supabase functions serve --network-id billskills-supabase --env-file supabase/functions/.env.local-test
    ```
-   Leave it running. No LLM or Gmail keys are set, so the parser and Gmail
+   Leave it running. `--network-id` must match `supabase start`'s, or serve
+   loops on "No such container: supabase_edge_runtime_…" and function calls
+   return HTTP 503. No LLM or Gmail keys are set, so the parser and Gmail
    functions fail closed: nothing local calls Groq or Google.
 
 5. **Point the Docker tests at it and create the test account:**
@@ -95,3 +97,18 @@ Why a dump and not the numbered migrations: no migration creates `receipts`
   settings; containers resolve it regardless.
 - **Not covered locally:** real parsing (Groq), Gmail/SMS imports, cron jobs,
   emails, Vercel-specific behaviour.
+
+## Duplicate check tests
+
+The receipt duplicate check + merge lives in the database
+(`supabase-edge/multiuser-24-receipt-dedupe.sql`; `load-local.sh` applies it).
+With local Supabase running and the schema loaded:
+
+```bash
+supabase-edge/tests/run-dedupe-tests.sh
+```
+
+It re-applies the migration, runs every rule in one rolled-back transaction,
+then races two real connections (an SMS and its email at the same moment
+must end as one receipt). Local databases only; see the script's header for
+running it against any throwaway Postgres instead.

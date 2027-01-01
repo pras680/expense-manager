@@ -70,10 +70,15 @@ const corsHeaders = {
 //    transfer" — moves to the LLM itself, which reads meaning rather than
 //    matching strings. See parse-receipt's system prompt.
 
+const REFUND_SUBJECT_RE = /\b(refund(ed)?|reversal|reversed|charge ?back|credited back|money back)\b/i
+
 const QUERY_TERMS = [
   'receipt', 'invoice', 'bill', 'order', 'payment', 'paid', 'transaction',
   'confirmed', 'delivered', 'itinerary', 'ticket', 'booking',
-  'paynow', 'paylah', 'transfer', 'uen'
+  'paynow', 'paylah', 'transfer', 'uen',
+  // Refund emails rarely say "receipt" or "payment" in a way the words above
+  // catch, and they're recorded as negative receipts (see processMessage).
+  'refund', 'refunded', 'reversed'
 ]
 
 const AMOUNT_RE =
@@ -405,19 +410,6 @@ async function accessTokenFor(userId: string, headers: RestHeaders): Promise<str
 
 type OwnerContext = { userId: string; householdId: string | null; defaultCurrency: string }
 
-interface DupCandidateRow {
-  id: string
-  merchant?: string | null
-  date?: string | null
-  card_bank?: string | null
-  card_last4?: string | null
-  source?: string | null
-  reviewed_at?: string | null
-  comment?: string | null
-  file_url?: string | null
-  raw_ocr_json?: unknown
-}
-
 // Household-scoped corrections learned from past edits (see
 // receipt_correction_rules / match_correction_rules in
 // multiuser-14-receipt-comment-and-learning.sql) — passed to parse-receipt
@@ -494,8 +486,15 @@ async function processMessage(
   // authoritative guard against re-importing on the overlapping window. Not
   // logged: this fires every run for the same handful of messages in the
   // overlap window, and "already have this one" isn't a finding.
+  // The household half covers an email that was merged into a housemate's
+  // SMS receipt: the id is stamped on *their* row, and without this the
+  // message would be fetched and LLM-parsed again on every scan in the
+  // lookback window before ingest_receipt recognised it.
+  const seenScope = owner.householdId
+    ? `or=(user_id.eq.${owner.userId},household_id.eq.${owner.householdId})`
+    : `user_id=eq.${owner.userId}`
   const seen = await fetch(
-    `${SUPABASE_URL}/rest/v1/receipts?select=id&gmail_message_id=eq.${messageId}&user_id=eq.${owner.userId}&limit=1`,
+    `${SUPABASE_URL}/rest/v1/receipts?select=id&gmail_message_id=eq.${messageId}&${seenScope}&limit=1`,
     { headers }
   )
   if (seen.ok) {
@@ -605,8 +604,19 @@ async function processMessage(
   const derivationNote = typeof parsed.derivation_note === 'string' ? parsed.derivation_note : null
 
   const merchant = typeof parsed.merchant === 'string' ? parsed.merchant.trim() : ''
-  const totalRaw = typeof parsed.total === 'number' ? parsed.total : Number(parsed.total)
-  if (!merchant || !Number.isFinite(totalRaw) || totalRaw <= 0) {
+  let totalRaw = typeof parsed.total === 'number' ? parsed.total : Number(parsed.total)
+  // A refund is kept, as a negative receipt — same as process-sms-inbox does
+  // for a reversal SMS — so refunds can be counted and net out of spending.
+  // parse-receipt signals one with a negative total. It occasionally misses,
+  // so a subject line that plainly says refund/reversal forces the sign too;
+  // the subject, not the body, because receipt footers routinely mention a
+  // "refund policy". Never linked to the original charge: like the SMS path,
+  // a refund is its own transaction, and the duplicate check only ever
+  // compares it with other refunds.
+  if (Number.isFinite(totalRaw) && totalRaw > 0 && REFUND_SUBJECT_RE.test(subject)) {
+    totalRaw = -totalRaw
+  }
+  if (!merchant || !Number.isFinite(totalRaw) || totalRaw === 0) {
     await logScan(owner.userId, messageId, subject, sender, receivedISO,
       'Looked like a receipt, but no merchant or amount could be read from it.', headers)
     return 'skipped'
@@ -643,77 +653,7 @@ async function processMessage(
     totalRaw, receiptCurrency, owner.defaultCurrency, normalizedDate
   )
 
-  // Cross-source duplicate guard — mirrors process-sms-inbox's: the same
-  // charge often reaches this owner as both a bank SMS and a receipt email
-  // (e.g. "NOVOWATT EV CHARGING SINGAPORE SGP" via SMS vs "Novowatt" via
-  // Gmail), and gmail_message_id alone only stops re-importing the same
-  // email twice, not the same real-world charge arriving from two sources.
-  try {
-    const scope = owner.householdId ? `household_id=eq.${owner.householdId}` : `user_id=eq.${owner.userId}`
-    const d = new Date(normalizedDate)
-    const from = new Date(d.getTime() - 24 * 60 * 60 * 1000).toISOString()
-    const to = new Date(d.getTime() + 24 * 60 * 60 * 1000).toISOString()
-    const dupResp = await fetch(
-      `${SUPABASE_URL}/rest/v1/receipts?select=id,merchant,date,card_bank,card_last4,source,reviewed_at,comment,file_url,raw_ocr_json&${scope}` +
-      `&total=gte.${(converted - 0.01).toFixed(2)}&total=lte.${(converted + 0.01).toFixed(2)}` +
-      `&date=gte.${from}&date=lte.${to}&limit=10`,
-      { headers }
-    )
-    if (dupResp.ok) {
-      const dupRows = await dupResp.json()
-      const needle = merchant.toLowerCase()
-      const cardKey = cardBank && cardLast4 ? `${cardBank.toLowerCase()}|${cardLast4}` : null
-      const candidates = Array.isArray(dupRows) ? (dupRows as DupCandidateRow[]).filter((r: DupCandidateRow) => {
-        const other = (r.merchant ?? '').toLowerCase()
-        if (other === needle || (other !== '' && (other.includes(needle) || needle.includes(other)))) return true
-        // Merchant text disagrees between sources more often than it should — e.g. an
-        // SMS names the actual merchant ("Transit") while the bank's own email names
-        // the bank instead ("UOB"), for the same charge. Same card + same amount + same
-        // calendar date is an independent signal strong enough to catch that case even
-        // when merchant text shares nothing.
-        if (cardKey && r.card_bank && r.card_last4 && utcDay(r.date) === utcDay(normalizedDate)) {
-          return `${r.card_bank.toLowerCase()}|${r.card_last4}` === cardKey
-        }
-        return false
-      }) : []
-      // Two thinner copies of one charge can exist (e.g. two SMS alerts) —
-      // prefer the one still waiting for review, then the closest in time.
-      const distance = (r: DupCandidateRow) => Math.abs(new Date(r.date ?? '').getTime() - d.getTime()) || 0
-      candidates.sort((a, b) =>
-        Number(a.reviewed_at != null) - Number(b.reviewed_at != null) || distance(a) - distance(b)
-      )
-      const matchRow = candidates[0]
-      if (matchRow) {
-        // An SMS alert is the least informative of the three sources — terse,
-        // no line items, often names the bank instead of the merchant. Rather
-        // than discard a richer email parse of the same charge, fold it into
-        // the SMS-created row instead of leaving two records (or losing the
-        // better data). An existing gmail/photo/manual row is never downgraded
-        // this way — this import doesn't out-rank those, so it's left a plain
-        // skip, same as before.
-        if (matchRow.source === 'sms') {
-          const merged = await mergeIntoExistingReceipt(matchRow, messageId, {
-            merchant, date: normalizedDate, total: converted, category,
-            cardBank, cardLast4, comment: derivationNote, rawText,
-            receiptCurrency, defaultCurrency: owner.defaultCurrency,
-            conversionRate: rate, convertedTotal: converted,
-            totalRaw, source: 'gmail', headers
-          })
-          // Not logged, same as a plain successful import: gmail_scan_log is
-          // deliberately a "what went wrong" list, and a merge is a success —
-          // it enriched an existing receipt, nothing here needs explaining.
-          if (merged) return 'merged'
-        }
-        await logScan(owner.userId, messageId, subject, sender, receivedISO,
-          `Matched an existing receipt from "${matchRow.merchant ?? 'another source'}" — treated as a duplicate.`, headers)
-        return 'skipped'
-      }
-    }
-  } catch (_err) {
-    // A failed duplicate check shouldn't block a legitimate import.
-  }
-
-  const body = {
+  const body: Record<string, unknown> = {
     merchant,
     date: normalizedDate,
     total: converted,
@@ -743,126 +683,79 @@ async function processMessage(
     }
   }
 
+  // Duplicate check + insert/merge in one locked database transaction
+  // (ingest_receipt, multiuser-24-receipt-dedupe.sql). The same charge often
+  // reaches a household as both a bank SMS and a receipt email ("NOVOWATT EV
+  // CHARGING SINGAPORE SGP" via SMS vs "Novowatt" via Gmail), and both cron
+  // jobs run on the same tick: the lock is what stops each from inserting
+  // because the other hadn't committed yet. Outcomes:
+  //   merged   — a thinner SMS-created receipt existed; the email was folded
+  //              into it (its fields win if nobody has reviewed that row,
+  //              otherwise only its raw text is attached).
+  //   skipped  — an equal-or-richer receipt (another email, a photo, a manual
+  //              entry) already covers this charge, or this very message was
+  //              already imported/merged.
+  //   inserted — new.
+  let result: IngestResult
+  try {
+    result = await ingestReceipt(body, headers, { ref: messageId })
+  } catch (err) {
+    await logScan(owner.userId, messageId, subject, sender, receivedISO,
+      'Parsed successfully, but saving the receipt failed.', headers)
+    console.error(`save failed for ${messageId}: ${err instanceof Error ? err.message : err}`)
+    return 'failed'
+  }
+  // Not logged, same as a plain successful import: gmail_scan_log is
+  // deliberately a "what went wrong" list, and a merge is a success.
+  if (result.action === 'merged') return 'merged'
+  if (result.action === 'skipped') {
+    // "already imported" is this same message again (overlapping lookback
+    // window, or racing itself) — not a finding.
+    if (result.reason !== 'already_imported') {
+      await logScan(owner.userId, messageId, subject, sender, receivedISO,
+        `Matched an existing receipt from "${result.match?.merchant ?? 'another source'}" — treated as a duplicate.`, headers)
+    }
+    return 'skipped'
+  }
+  return 'imported'
+}
+
+type IngestResult = {
+  action: 'inserted' | 'merged' | 'skipped'
+  receipt_id: string | null
+  reason?: string
+  match?: { id: string; merchant: string | null; date: string | null; source: string | null }
+}
+
+// If the RPC answers with an error (most likely: the migration hasn't been
+// run on this database yet) the receipt is still saved with a plain insert —
+// a missed duplicate is recoverable, a dropped receipt is not. A network
+// failure is left to throw: the call may have committed, and the next scan's
+// duplicate check will recognise the message.
+async function ingestReceipt(
+  body: Record<string, unknown>,
+  headers: RestHeaders,
+  options: Record<string, unknown> = {}
+): Promise<IngestResult> {
+  const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ingest_receipt`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ p_receipt: body, p_options: options })
+  })
+  if (resp.ok) return await resp.json() as IngestResult
+  console.error(`ingest_receipt HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)} — falling back to a plain insert`)
+
   const insert = await fetch(`${SUPABASE_URL}/rest/v1/receipts`, {
     method: 'POST',
     headers: { ...headers, Prefer: 'return=minimal' },
     body: JSON.stringify(body)
   })
   if (!insert.ok) {
-    // A unique violation here means a concurrent run already imported it —
-    // not logged, for the same reason the earlier "already imported" check
-    // isn't: it's not a finding, it's this same message racing itself.
-    if (insert.status === 409) return 'skipped'
-    await logScan(owner.userId, messageId, subject, sender, receivedISO,
-      'Parsed successfully, but saving the receipt failed.', headers)
-    console.error(`insert failed for ${messageId}: ${insert.status} ${(await insert.text()).slice(0, 200)}`)
-    return 'failed'
+    // A unique violation means a concurrent run already imported this message.
+    if (insert.status === 409) return { action: 'skipped', receipt_id: null, reason: 'already_imported' }
+    throw new Error(`Insert HTTP ${insert.status}: ${(await insert.text()).slice(0, 200)}`)
   }
-  return 'imported'
-}
-
-// Folds a richer Gmail parse into an existing SMS-sourced receipt instead of
-// leaving two records for the same charge. Two different write modes depending
-// on whether a human has already reviewed the SMS-created row:
-//
-// - Not yet reviewed (reviewed_at is null): the email's structured fields win
-//   outright — merchant, category, card info, source flips to 'gmail' — same
-//   as if the email had been imported first. reviewed_at is left null; this
-//   is still an unattended import, nobody has confirmed it.
-// - Already reviewed: a human already confirmed this receipt's merchant/
-//   category/etc, so those are left untouched. Only raw, non-interpretive
-//   content is attached (the email's own text/line items, and a receipt
-//   image/file if the SMS-created row didn't already have one).
-//
-// Idempotent by design: the scanner re-lists messages inside its lookback
-// window on every run (see the "already imported" comment above), so the
-// same email can be handed to this function more than once. raw_ocr_json's
-// merged_from list is checked first and is what makes a repeat call a no-op
-// rather than double-appending the same comment/line items.
-async function mergeIntoExistingReceipt(
-  existing: DupCandidateRow,
-  messageId: string,
-  candidate: {
-    merchant: string
-    date: string
-    total: number
-    category: string
-    cardBank: string | null
-    cardLast4: string | null
-    comment: string | null
-    rawText: string
-    receiptCurrency: string
-    defaultCurrency: string
-    conversionRate: number
-    convertedTotal: number
-    totalRaw: number
-    source: 'gmail'
-    headers: RestHeaders
-  }
-): Promise<boolean> {
-  const existingRaw = (existing.raw_ocr_json && typeof existing.raw_ocr_json === 'object'
-    ? existing.raw_ocr_json as Record<string, unknown>
-    : {}) as Record<string, unknown>
-  const mergedFrom = Array.isArray(existingRaw.merged_from) ? existingRaw.merged_from as unknown[] : []
-  const alreadyMerged = mergedFrom.some((m) =>
-    m && typeof m === 'object' && (m as Record<string, unknown>).source === candidate.source &&
-    (m as Record<string, unknown>).ref === messageId
-  )
-  if (alreadyMerged) return true
-
-  const rawOcrJson = {
-    ...existingRaw,
-    merged_from: [...mergedFrom, { source: candidate.source, ref: messageId, merged_at: new Date().toISOString() }]
-  }
-
-  const commentLabel = 'email'
-  const mergedComment = candidate.comment && !(existing.comment ?? '').includes(candidate.comment)
-    ? (existing.comment ? `${existing.comment}\n\n[Also seen via ${commentLabel}] ${candidate.comment}` : candidate.comment)
-    : existing.comment
-
-  const body: Record<string, unknown> = existing.reviewed_at
-    ? {
-        // Reviewed — only raw content and provenance may change.
-        raw_ocr_json: rawOcrJson,
-        comment: mergedComment,
-        // The message id is provenance, not a reviewed field: it's what makes
-        // this merge idempotent on the next scan, regardless of whether this
-        // receipt belongs to the caller or a household-mate.
-        gmail_message_id: messageId
-      }
-    : {
-        // Not yet reviewed — the email's own read of the charge wins.
-        merchant: candidate.merchant,
-        date: candidate.date,
-        total: candidate.total,
-        currency: candidate.defaultCurrency,
-        category: candidate.category,
-        card_bank: candidate.cardBank,
-        card_last4: candidate.cardLast4,
-        source: candidate.source,
-        gmail_message_id: messageId,
-        comment: mergedComment,
-        raw_ocr_json: {
-          ...rawOcrJson,
-          raw_text: candidate.rawText,
-          extracted_digits: candidate.cardLast4 ?? '',
-          receipt_amount: String(candidate.totalRaw),
-          card_last4: candidate.cardLast4 ?? '',
-          card_bank: candidate.cardBank ?? '',
-          category: candidate.category,
-          default_currency: candidate.defaultCurrency,
-          receipt_currency: candidate.receiptCurrency,
-          conversion_rate: String(candidate.conversionRate),
-          converted_total: String(candidate.convertedTotal)
-        }
-      }
-
-  const resp = await fetch(`${SUPABASE_URL}/rest/v1/receipts?id=eq.${existing.id}`, {
-    method: 'PATCH',
-    headers: { ...candidate.headers, Prefer: 'return=minimal' },
-    body: JSON.stringify(body)
-  })
-  return resp.ok
+  return { action: 'inserted', receipt_id: null, reason: 'fallback' }
 }
 
 // Diagnostic trail for "why didn't this email become a receipt" — see
@@ -948,12 +841,4 @@ async function recordError(userId: string, message: string, headers: RestHeaders
 
 function json(body: unknown, status = 200, extra: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, ...extra } })
-}
-
-// Calendar day (UTC) of a stored or incoming date. The card+same-day duplicate
-// rule used to compare raw strings, which never matched: PostgREST returns
-// '2026-09-27T00:00:00+00:00' where toISOString() gives '...T00:00:00.000Z'.
-function utcDay(value: string | null | undefined): string | null {
-  const t = new Date(value ?? '')
-  return Number.isNaN(t.getTime()) ? null : t.toISOString().slice(0, 10)
 }

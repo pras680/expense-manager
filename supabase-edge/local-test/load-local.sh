@@ -15,7 +15,9 @@ fi
 command -v docker >/dev/null 2>&1 || { echo "docker CLI not found. Is Docker Desktop installed and running?" >&2; exit 1; }
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 here="$repo/supabase-edge/local-test"
-dump="$here/.schema/live-schema.sql"
+# SCHEMA_DUMP overrides the dump to load. CI sets it to the committed
+# schema-baseline.sql (structure only), since .schema/ is gitignored.
+dump="${SCHEMA_DUMP:-$here/.schema/live-schema.sql}"
 cd "$repo"
 
 # The local DB container `supabase start` creates for project_id
@@ -38,7 +40,7 @@ if [ "$(psql_local -tAc "select to_regclass('public.receipts') is not null")" = 
   exit 1
 fi
 
-echo "[local] 1/3 Loading structure dump..."
+echo "[local] 1/4 Loading structure dump..."
 # Live has pg_cron and pg_net enabled; locally they're available but off.
 # Enabling them only creates their schemas (no jobs are scheduled), so any
 # function or grant in the dump that names them still loads.
@@ -54,12 +56,17 @@ skipped=$(grep -cE "$skip_re" "$dump" || true)
 echo "[local]     (skipping $skipped line(s): default-privilege restatements + schema comment; local image already has them)"
 grep -vE "$skip_re" "$dump" | psql_local --single-transaction
 
-echo "[local] 2/3 Creating private receipt-documents bucket..."
+echo "[local] 2/4 Creating private receipt-documents bucket..."
 psql_local -c "insert into storage.buckets (id, name, public) values ('receipt-documents', 'receipt-documents', false)
                on conflict (id) do update set public = false;"
 
-echo "[local] 3/3 Storage policies (multiuser-05, idempotent)..."
+echo "[local] 3/4 Storage policies (multiuser-05, idempotent)..."
 psql_local < supabase-edge/multiuser-05-storage.sql
+
+echo "[local] 4/4 Receipt duplicate check functions (multiuser-24, idempotent)..."
+# Functions only. Already inside the dump once it has been run on live and
+# re-dumped; applied here so an older dump (and CI's baseline) has them too.
+psql_local < supabase-edge/multiuser-24-receipt-dedupe.sql >/dev/null
 
 echo "[local] Checklist:"
 docker exec -i "$db" psql -U postgres -d postgres -P pager=off < "$here/verify.sql"

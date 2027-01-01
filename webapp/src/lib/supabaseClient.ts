@@ -227,174 +227,129 @@ export async function updateReceipt(id: string, input: ReceiptWriteInput): Promi
   }
 }
 
-// Richer sources should never be silently dropped as duplicates of a thinner
-// one, and shouldn't be silently downgraded by one either — 'manual' and
-// 'photo' rank the same since both are typed/confirmed by a person right in
-// the form, regardless of whether a photo happens to be attached.
-const SOURCE_RICHNESS: Record<ReceiptSource, number> = { sms: 0, gmail: 1, manual: 2, photo: 2 }
+// ---------------------------------------------------------------------------
+// Duplicate check + merge
+// ---------------------------------------------------------------------------
+//
+// The rule itself lives in the database (multiuser-24-receipt-dedupe.sql):
+// find_receipt_duplicate() / ingest_receipt() are the same functions
+// process-sms-inbox and scan-gmail call, so all three load paths judge "is
+// this the same charge?" identically, and ingest_receipt does the check and
+// the write as one locked transaction — a save here can't interleave with a
+// cron import of the same charge. Called as the signed-in user, RLS scopes
+// both to the caller's own + household rows.
 
-export interface DuplicateCandidateRow {
+export interface DuplicateMatch {
   id: string
   merchant: string | null
   date: string | null
-  card_bank: string | null
-  card_last4: string | null
   source: string | null
-  reviewed_at: string | null
-  comment: string | null
-  file_url: string | null
-  raw_ocr_json: unknown
+  /**
+   * 'strong': merchant, card or message text ties it to this save.
+   * 'weak': only the amount and the day agree — worth asking about, never
+   * merged without the user saying so.
+   */
+  strength: 'strong' | 'weak'
+  reviewed: boolean
+  /** The existing receipt was itself typed or photographed — this is probably a second scan of the same paper. */
+  sameOrRicher: boolean
 }
 
-// Mirrors the household/user-scoped, total+date+(merchant-or-card) duplicate
-// guard in process-sms-inbox/scan-gmail. Those two run as service_role and
-// filter by household by hand; here RLS already scopes the select to the
-// caller's own + household rows, so no explicit filter is needed.
-// Calendar day (UTC, same basis every pipeline normalizes dates to) of a
-// stored or incoming date. The card rule below used to compare raw strings,
-// which never matched: PostgREST returns '2026-09-27T00:00:00+00:00' while
-// toISOString() gives '2026-09-27T00:00:00.000Z' — same instant, different text.
-function utcDay(value: string | null | undefined): string | null {
-  const t = new Date(value ?? '')
-  return Number.isNaN(t.getTime()) ? null : t.toISOString().slice(0, 10)
-}
-
-// Exported so a caller can check for a match and let the user confirm before
-// committing to a merge (AddReceiptPage), instead of merging silently.
-export async function findDuplicateForMerge(input: ReceiptWriteInput): Promise<DuplicateCandidateRow | null> {
-  const incomingRichness = SOURCE_RICHNESS[input.source ?? 'manual'] ?? 2
-  const d = new Date(input.date)
-  if (Number.isNaN(d.getTime())) return null
-  const incomingDay = utcDay(input.date)
-  const from = new Date(d.getTime() - 24 * 60 * 60 * 1000).toISOString()
-  const to = new Date(d.getTime() + 24 * 60 * 60 * 1000).toISOString()
-
-  const resp = await authorizedFetch(
-    `${REST_URL}/receipts?select=id,merchant,date,card_bank,card_last4,source,reviewed_at,comment,file_url,raw_ocr_json` +
-    `&total=gte.${(input.total - 0.01).toFixed(2)}&total=lte.${(input.total + 0.01).toFixed(2)}` +
-    `&date=gte.${from}&date=lte.${to}&limit=10`
-  )
-  if (!resp.ok) return null
-  const rows = await resp.json()
-  if (!Array.isArray(rows)) return null
-
-  const needle = input.merchant.trim().toLowerCase()
-  const cardKey = input.cardBank && input.cardLast4 ? `${input.cardBank.toLowerCase()}|${input.cardLast4}` : null
-  const matches = (rows as DuplicateCandidateRow[]).filter((r) => {
-    // Only worth merging into a strictly less-rich existing source — an
-    // equal-or-richer one is either a genuinely separate purchase or already
-    // the best copy of this data, so it's left alone (a plain duplicate, same
-    // as before this existed).
-    const existingRichness = SOURCE_RICHNESS[(r.source as ReceiptSource) ?? 'manual'] ?? 2
-    if (existingRichness >= incomingRichness) return false
-    const other = (r.merchant ?? '').toLowerCase()
-    if (other === needle || (other !== '' && needle !== '' && (other.includes(needle) || needle.includes(other)))) return true
-    // Same reasoning as the edge functions' guard: merchant text disagrees
-    // across sources more often than expected, but the same card charged on
-    // the same calendar date is an independently strong signal on its own.
-    if (cardKey && r.card_bank && r.card_last4 && utcDay(r.date) === incomingDay) {
-      return `${r.card_bank.toLowerCase()}|${r.card_last4}` === cardKey
-    }
-    return false
+// Looked up before saving so the user can confirm (AddReceiptPage) instead of
+// a merge happening silently. Fail-open: any problem reads as "no duplicate"
+// — a failed check must never block a legitimate save.
+export async function findDuplicateForMerge(input: ReceiptWriteInput): Promise<DuplicateMatch | null> {
+  const resp = await authorizedFetch(`${REST_URL}/rpc/find_receipt_duplicate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_receipt: buildReceiptBody(input, true) })
   })
-  // More than one thinner copy of the same charge can exist (e.g. two SMS
-  // alerts for one purchase). Prefer the one still waiting for review — that's
-  // the copy this save is meant to complete — then the closest in time.
-  const distance = (r: DuplicateCandidateRow) => Math.abs(new Date(r.date ?? '').getTime() - d.getTime()) || 0
-  matches.sort((a, b) =>
-    Number(a.reviewed_at !== null) - Number(b.reviewed_at !== null) || distance(a) - distance(b)
-  )
-  return matches[0] ?? null
-}
-
-// baseRaw is what the merged row's raw_ocr_json content actually becomes;
-// existingRaw is only consulted for its merged_from history, which always
-// carries forward regardless of which side's content wins.
-function mergeRawOcrJson(
-  baseRaw: Record<string, unknown>,
-  existingRaw: Record<string, unknown>,
-  input: ReceiptWriteInput
-): Record<string, unknown> {
-  const mergedFrom = Array.isArray(existingRaw.merged_from) ? existingRaw.merged_from as unknown[] : []
+  if (!resp.ok) return null
+  const row = await resp.json() as Record<string, unknown> | null
+  if (!row || typeof row.id !== 'string') return null
   return {
-    ...baseRaw,
-    merged_from: [
-      ...mergedFrom,
-      { source: input.source ?? 'manual', merged_at: new Date().toISOString() }
-    ]
+    id: row.id,
+    merchant: typeof row.merchant === 'string' ? row.merchant : null,
+    date: typeof row.date === 'string' ? row.date : null,
+    source: typeof row.source === 'string' ? row.source : null,
+    strength: row.strength === 'weak' ? 'weak' : 'strong',
+    reviewed: row.reviewed === true,
+    sameOrRicher: row.same_or_richer === true
   }
 }
 
-// Folds a richer manual/photo entry into an existing sms/gmail-sourced
-// duplicate instead of creating a second record for the same charge — the
-// one gap insertReceipt alone doesn't cover (manual/photo skip the duplicate
-// guard entirely otherwise). Two write modes, same split as scan-gmail's:
-//
-// - Not yet reviewed: this save IS the review, so the incoming source's own
-//   content replaces the thinner existing content outright, everywhere —
-//   structured fields (merchant, category, card info, source) AND raw
-//   content (raw_ocr_json, so a photo/PDF's own OCR transcription becomes
-//   the receipt's raw text instead of the original SMS body staying behind
-//   under a 'merged' label).
-// - Already reviewed by a human: their confirmed fields are left untouched;
-//   only raw, non-interpretive content (raw text/line items, a receipt image
-//   if one wasn't already attached, an appended comment) is folded in.
-export async function mergeIntoReceipt(existing: DuplicateCandidateRow, input: ReceiptWriteInput): Promise<void> {
-  const existingRaw = (existing.raw_ocr_json && typeof existing.raw_ocr_json === 'object'
-    ? existing.raw_ocr_json as Record<string, unknown>
-    : {}) as Record<string, unknown>
-  const commentLabel = input.source === 'photo' ? 'photo' : 'manual entry'
-  const mergedComment = input.comment && !(existing.comment ?? '').includes(input.comment)
-    ? (existing.comment ? `${existing.comment}\n\n[Also seen via ${commentLabel}] ${input.comment}` : input.comment)
-    : existing.comment
+export interface SaveReceiptResult {
+  /** 'merged': the save landed on an existing receipt (receiptId) instead of a new row. */
+  action: 'inserted' | 'merged'
+  receiptId: string
+  merchant: string | null
+}
 
-  if (existing.reviewed_at) {
-    const mergedRaw = mergeRawOcrJson(existingRaw, existingRaw, input)
-    const body: Record<string, unknown> = { raw_ocr_json: mergedRaw, comment: mergedComment }
-    if (!existing.file_url && input.fileUrl) body.file_url = input.fileUrl
-    const resp = await authorizedFetch(`${REST_URL}/receipts?id=eq.${existing.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-      body: JSON.stringify(body)
+// Saves a new receipt through ingest_receipt.
+//   'auto'     — the normal save. Nothing was found a moment ago by
+//                findDuplicateForMerge; if an import of the same charge slipped
+//                in since, the database folds this save into it rather than
+//                leaving two rows. A person's save is never dropped
+//                (never_skip).
+//   'separate' — the user was shown a match and said it's a different purchase.
+// If the RPC itself fails for any reason the receipt is still saved the old
+// way: a missed duplicate is recoverable, a lost receipt is not.
+export async function saveNewReceipt(
+  input: ReceiptWriteInput,
+  mode: 'auto' | 'separate' = 'auto'
+): Promise<SaveReceiptResult> {
+  const resp = await authorizedFetch(`${REST_URL}/rpc/ingest_receipt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      p_receipt: buildReceiptBody(input, true),
+      p_options: { mode, never_skip: true }
     })
-    await throwIfNotOk(resp, 'Merge receipt failed')
-    await throwIfNoRowsUpdated(resp)
-    return
-  }
-
-  const patch = (withOptional: boolean) => {
-    const incomingBody = buildReceiptBody(input, withOptional)
-    const incomingRaw = incomingBody.raw_ocr_json as Record<string, unknown>
-    return authorizedFetch(`${REST_URL}/receipts?id=eq.${existing.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-      body: JSON.stringify({
-        ...incomingBody,
-        raw_ocr_json: mergeRawOcrJson(incomingRaw, existingRaw, input),
-        comment: mergedComment
-      })
-    })
-  }
-  let resp = await patch(true)
+  })
   if (!resp.ok) {
-    const errBody = await resp.text()
-    if (isMissingColumnError(errBody)) {
-      resp = await patch(false)
-    } else {
-      throw new Error(`Merge receipt failed: HTTP ${resp.status} ${errBody.slice(0, 300)}`)
-    }
+    console.error(`ingest_receipt failed: HTTP ${resp.status} — saving without the duplicate check`)
+    return { action: 'inserted', receiptId: await insertReceipt(input), merchant: null }
   }
-  await throwIfNotOk(resp, 'Merge receipt failed')
-  await throwIfNoRowsUpdated(resp)
+  const result = await resp.json() as {
+    action?: string
+    receipt_id?: string
+    match?: { merchant?: string | null }
+  } | null
+  if (!result || typeof result.receipt_id !== 'string') throw new Error('Save receipt: response missing id')
+  return {
+    action: result.action === 'merged' ? 'merged' : 'inserted',
+    receiptId: result.receipt_id,
+    merchant: result.match?.merchant ?? null
+  }
 }
 
-// PostgREST reports a row RLS refused to update as 200 with an empty array —
-// without this, a refused merge looks exactly like a successful one.
-async function throwIfNoRowsUpdated(resp: Response) {
-  const rows = await resp.json()
-  if (Array.isArray(rows) && rows.length === 0) {
+// Folds this save into an existing receipt the user confirmed is the same
+// charge, instead of creating a second record. What "fold" means is decided
+// in the database (merge_receipt_payload):
+//
+// - Existing row not yet reviewed (an SMS/email import): this save IS the
+//   review, so its content replaces the thinner content outright — structured
+//   fields and raw text — except card details this save doesn't have, which
+//   are kept. The replaced text is preserved under raw_ocr_json.merged_from.
+// - Already reviewed (or itself a manual/photo entry): confirmed fields are
+//   left untouched; only raw content is attached (text/line items under
+//   merged_from, a receipt image if there wasn't one, an appended comment).
+export async function mergeIntoReceipt(existingId: string, input: ReceiptWriteInput): Promise<void> {
+  const resp = await authorizedFetch(`${REST_URL}/rpc/ingest_receipt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      p_receipt: buildReceiptBody(input, true),
+      p_options: { mode: 'merge', merge_into: existingId }
+    })
+  })
+  if (resp.ok) return
+  const errBody = await resp.text()
+  // 42501: RLS hid or refused the target row.
+  if (resp.status === 403 || errBody.includes('42501')) {
     throw new Error("Couldn't merge into the matching receipt — it belongs to someone you can't edit.")
   }
+  throw new Error(`Merge receipt failed: HTTP ${resp.status} ${errBody.slice(0, 300)}`)
 }
 
 export async function deleteReceipt(id: string): Promise<void> {

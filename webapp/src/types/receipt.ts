@@ -34,8 +34,8 @@ export interface Receipt {
   /** Auto-filled from the parser's derivation_note, freely editable afterward. */
   comment: string | null
   /**
-   * One entry per source folded into this receipt by the duplicate-merge
-   * guard (process-sms-inbox/scan-gmail/AddReceiptPage's mergeIntoReceipt) —
+   * One entry per other source this receipt absorbed, written by the
+   * database's merge_receipt_payload (multiuser-24-receipt-dedupe.sql) —
    * see raw_ocr_json.merged_from and "Duplicate detection and merging" in
    * CLAUDE.md. Empty for a receipt that only ever had one source.
    */
