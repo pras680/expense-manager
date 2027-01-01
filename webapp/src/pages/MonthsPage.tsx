@@ -7,6 +7,7 @@ import { formatMoney, plural } from '../lib/format'
 import { monthTotals } from '../lib/insights'
 import { useTrail } from '../lib/trail'
 import { PageHeader } from '../components/PageHeader'
+import { AskButton } from '../components/TalkToMe'
 import { Card, EmptyState } from '../components/ui'
 import { Icon } from '../components/Icon'
 
@@ -30,7 +31,7 @@ export function MonthsPage() {
 
   return (
     <div className="flex flex-col gap-3.5 px-4 pt-4 pb-6">
-      <PageHeader backTo="/reports" trail={trail} />
+      <PageHeader backTo="/reports" trail={trail} action={<AskButton />} />
 
       <Card className="p-[22px]">
         <h1 className="text-sm text-muted">Typical month</h1>

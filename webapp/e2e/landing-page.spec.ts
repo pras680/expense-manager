@@ -74,6 +74,9 @@ test('"Typical month" opens the list of months the average is drawn from', async
 
 test('"Where it went", when shown, lists categories with percentages that never exceed 100', async ({ page }) => {
   const heading = page.getByRole('heading', { name: 'Where it went' })
+  // Home shows only "Loading…" until receipts arrive; checking before then
+  // made this skip at random (it did on one mobile run with data present).
+  await expect(page.getByText('Loading…')).toHaveCount(0)
   // Only renders when there is this-month expense data — conditional on which
   // fixtures land in the current month, so skip rather than assert a state.
   if ((await heading.count()) === 0) {

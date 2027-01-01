@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { useLocation } from 'react-router-dom'
 import { useChat, type ChatMessage } from '../hooks/useChat'
 import type { AgentToolCall } from '../lib/supabaseClient'
 import { Icon } from './Icon'
@@ -19,43 +18,29 @@ const TOOL_LABELS: Record<string, string> = {
   search_purchased_items: 'Purchased items'
 }
 
-// The floating launcher shows on the two tabs where a spending question comes
-// up naturally: Insights (and its drill-down) and the Receipts list. Home has
-// its own Ask bar instead, and everywhere else — forms, a single receipt, the
-// You pages — it would only sit on top of the thing being read or typed.
-function launcherHidden(pathname: string): boolean {
-  return !(pathname === '/receipts' || pathname.startsWith('/reports'))
+// The Ask button lives in the header row of the screens where a spending
+// question comes up naturally: Receipts, and Insights with its drill-down
+// (each page renders <AskButton /> itself). It used to float at the bottom
+// right, where it sat on top of the amounts column; the header row always has
+// free space on the right. Home has its own Ask bar instead.
+export function AskButton() {
+  const { setOpen } = useChat()
+  return (
+    <button
+      type="button"
+      onClick={() => setOpen(true)}
+      className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-accent pr-4 pl-3 font-display text-[15px] font-semibold text-on-accent active:scale-95 motion-safe:transition-transform"
+      aria-label="Talk to me — ask about your spending"
+    >
+      <Icon name="sparkles" size={18} />
+      Ask
+    </button>
+  )
 }
 
 export function TalkToMe() {
-  const { open, setOpen } = useChat()
-  const { pathname } = useLocation()
-
-  return (
-    <>
-      {!open && !launcherHidden(pathname) && (
-        // Centred over the same phone-width column as the page, so on a wide
-        // screen it sits beside the content instead of in the window's corner.
-        <div
-          className="pointer-events-none fixed inset-x-0 z-30 px-4"
-          style={{ bottom: 'calc(5.5rem + env(safe-area-inset-bottom))' }}
-        >
-          <div className="mx-auto flex max-w-xl justify-end">
-            <button
-              type="button"
-              onClick={() => setOpen(true)}
-              className="pointer-events-auto flex h-14 items-center gap-2 rounded-full bg-accent pr-5 pl-4 font-display text-base font-semibold text-on-accent shadow-lg shadow-black/30 active:scale-95 motion-safe:animate-rise motion-safe:transition-transform"
-              aria-label="Talk to me — ask about your spending"
-            >
-              <Icon name="sparkles" size={22} />
-              Ask
-            </button>
-          </div>
-        </div>
-      )}
-      {open && <ChatPanel />}
-    </>
-  )
+  const { open } = useChat()
+  return open ? <ChatPanel /> : null
 }
 
 function ChatPanel() {
