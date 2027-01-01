@@ -12,6 +12,7 @@ import {
 import { isMonthKey, periodLabel, periodShortLabel, readPeriod } from '../lib/period'
 import { extendTrail, useTrail } from '../lib/trail'
 import { PageHeader } from '../components/PageHeader'
+import { AskButton } from '../components/TalkToMe'
 import { MonthBars } from '../components/MonthBars'
 import { CategoryIcon } from '../components/CategoryIcon'
 import { ReceiptCard } from '../components/ReceiptCard'
@@ -101,7 +102,7 @@ export function CategoryPage() {
 
   return (
     <div className="flex flex-col gap-3.5 px-4 pt-4 pb-6">
-      <PageHeader backTo={insightsHref} trail={trail} />
+      <PageHeader backTo={insightsHref} trail={trail} action={<AskButton />} />
 
       <Card className="p-[22px]">
         <div className="flex items-center gap-3">

@@ -79,3 +79,20 @@ test('transfers are listed apart from spending', async ({ page }) => {
   await expect(page.getByText(/Moved, not spent/)).toBeVisible()
   await expect(page.getByRole('link', { name: /Local Transfer/ })).toBeVisible()
 })
+
+// Insights and Every month must agree on how many receipts a month has
+// (transfers included). They once disagreed: 7 vs 8 for the same month.
+test('Insights and Every month show the same receipt count for a month', async ({ page }) => {
+  await openApp(page, '/reports/monthly')
+  const row = page.locator('a[href^="/reports?m="]').first()
+  await expect(row).toBeVisible()
+  const monthCount = Number((await row.innerText()).match(/(\d+) receipts?/)?.[1])
+  expect(monthCount).toBeGreaterThan(0)
+
+  await row.click()
+  await expect(page).toHaveURL(/\/reports\?m=/)
+  const header = page.locator('a[href^="/reports/category/All"]').first()
+  await expect(header).toContainText(/\d+ receipts?/)
+  const insightsCount = Number((await header.innerText()).match(/(\d+) receipts?/)?.[1])
+  expect(insightsCount).toBe(monthCount)
+})

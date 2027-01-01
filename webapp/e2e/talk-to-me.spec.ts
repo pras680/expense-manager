@@ -163,3 +163,24 @@ test.describe('Talk to me', () => {
     await expect(panel(page).getByRole('button', { name: 'How much did I spend last month?' })).toBeVisible()
   })
 })
+
+// The Ask button sits in the header row (top right) of Receipts and Insights
+// and its drill-down, not floating over the content: it used to cover the
+// amounts column at the bottom right.
+test.describe('Ask button placement', () => {
+  for (const path of ['/receipts', '/reports', '/reports/monthly']) {
+    test(`is in the header of ${path} and opens the chat`, async ({ page }) => {
+      await openApp(page, path)
+      const ask = launcher(page)
+      await expect(ask).toBeVisible()
+      const box = await ask.boundingBox()
+      // Header row: within the first ~100px of the page, at the right edge of
+      // the content column rather than over a list.
+      expect(box?.y ?? 999).toBeLessThan(100)
+      const vw = page.viewportSize()?.width ?? 0
+      expect((box?.x ?? 0) + (box?.width ?? 0)).toBeGreaterThan(vw / 2)
+      await ask.click()
+      await expect(panel(page)).toBeVisible()
+    })
+  }
+})

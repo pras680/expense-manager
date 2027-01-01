@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { useReceipts } from '../hooks/useReceipts'
+import { AskButton } from '../components/TalkToMe'
 import { useAuth } from '../hooks/useAuth'
 import { useSettings } from '../hooks/useSettings'
 import { ReceiptCard } from '../components/ReceiptCard'
@@ -130,14 +131,17 @@ export function ReceiptsListPage() {
     <div className="flex flex-col gap-3.5 px-4 pt-5 pb-6">
       <div className="flex items-center justify-between gap-3">
         <h1 className="font-display text-[30px] leading-none font-bold tracking-tight text-ink">Receipts</h1>
-        <button
-          type="button"
-          onClick={() => refresh()}
-          aria-label="Refresh"
-          className="flex h-11 w-11 items-center justify-center rounded-full bg-card text-ink active:bg-card-2"
-        >
-          <Icon name="refresh" size={18} />
-        </button>
+        <div className="flex items-center gap-2">
+          <AskButton />
+          <button
+            type="button"
+            onClick={() => refresh()}
+            aria-label="Refresh"
+            className="flex h-11 w-11 items-center justify-center rounded-full bg-card text-ink active:bg-card-2"
+          >
+            <Icon name="refresh" size={18} />
+          </button>
+        </div>
       </div>
 
       <label className="flex min-h-[52px] items-center gap-2.5 rounded-full bg-card px-4 focus-within:ring-2 focus-within:ring-accent">

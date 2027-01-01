@@ -10,6 +10,7 @@ import {
 import { isMonthKey, periodLabel, periodShortLabel, readPeriod } from '../lib/period'
 import { extendTrail, useTrail } from '../lib/trail'
 import { PageHeader } from '../components/PageHeader'
+import { AskButton } from '../components/TalkToMe'
 import { MonthBars } from '../components/MonthBars'
 import { ReceiptCard } from '../components/ReceiptCard'
 import { Card, Chip, EmptyState, SortSelect } from '../components/ui'
@@ -69,7 +70,7 @@ export function MerchantPage() {
 
   return (
     <div className="flex flex-col gap-3.5 px-4 pt-4 pb-6">
-      <PageHeader backTo={parentHref} trail={trail} />
+      <PageHeader backTo={parentHref} trail={trail} action={<AskButton />} />
 
       <Card className="p-[22px]">
         <h1 className="truncate font-display text-xl font-semibold tracking-tight text-ink">{merchant}</h1>

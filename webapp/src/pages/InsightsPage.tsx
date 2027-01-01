@@ -13,6 +13,7 @@ import { MonthBars } from '../components/MonthBars'
 import { CategoryIcon } from '../components/CategoryIcon'
 import { Card, CardTitle, Chip, EmptyState, NavRow } from '../components/ui'
 import { Icon } from '../components/Icon'
+import { AskButton } from '../components/TalkToMe'
 
 // Insights: the top of the drill-down. Pick a month on the chart, see how it
 // split by category, and keep tapping: category -> merchant -> receipt.
@@ -57,6 +58,10 @@ export function InsightsPage() {
   const moved = useMemo(() => byCategory(inSelected.filter((r) => !isExpenseReceipt(r))), [inSelected])
   const categories = useMemo(() => byCategory(spend), [spend])
   const total = useMemo(() => sumTotals(spend), [spend])
+  // Transfers and card-bill payments count as receipts (same as Every month),
+  // but not as spend: they're named here so "8 receipts" next to a 7-row
+  // spending list isn't a puzzle.
+  const movedCount = inSelected.length - spend.length
 
   const here = { label: periodShortLabel(selected), to: isAllTime || selected !== currentMonth ? `/reports?m=${selected}` : '/reports' }
   const down = extendTrail(trail, here)
@@ -64,7 +69,10 @@ export function InsightsPage() {
 
   return (
     <div className="flex flex-col gap-3.5 px-4 pt-5 pb-6">
-      <h1 className="font-display text-[30px] leading-none font-bold tracking-tight text-ink">Insights</h1>
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="font-display text-[30px] leading-none font-bold tracking-tight text-ink">Insights</h1>
+        <AskButton />
+      </div>
 
       <Card className="p-[22px]">
         <div className="text-sm text-muted">{isAllTime ? 'All time' : monthLabel(selected)}</div>
@@ -76,7 +84,8 @@ export function InsightsPage() {
           state={down}
           className="mt-1 flex h-11 items-center gap-1 text-[13px] text-muted active:opacity-70"
         >
-          {plural(spend.length, 'receipt')}
+          {plural(inSelected.length, 'receipt')}
+          {movedCount > 0 && ` · ${plural(movedCount, 'transfer')}`}
           <Icon name="chevron-right" size={14} />
         </Link>
 

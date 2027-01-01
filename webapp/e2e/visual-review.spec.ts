@@ -156,7 +156,7 @@ test.describe('signed-in screens', () => {
     { name: 'you', path: '/settings', ready: (p) => p.getByRole('heading', { name: 'You' }) },
     { name: 'you-household', path: '/settings/household', ready: (p) => p.getByRole('heading', { name: 'Household', exact: true }) },
     { name: 'you-sms', path: '/settings/sms', ready: (p) => p.getByRole('heading', { name: 'SMS Import' }) },
-    { name: 'you-categories', path: '/settings/categories', ready: (p) => p.getByRole('heading', { name: 'Categories' }) },
+    { name: 'you-categories', path: '/settings/categories', ready: (p) => p.getByRole('heading', { name: 'Categories', exact: true }) },
     { name: 'you-gmail', path: '/settings/gmail', ready: (p) => p.getByRole('heading', { name: 'Gmail import' }) },
   ]
 
